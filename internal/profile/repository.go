@@ -10,16 +10,34 @@ import (
 
 // Repository 封装资料领域的数据访问逻辑。
 type Repository struct {
-	db *sqlx.DB
+	db sqlx.ExtContext
 }
 
-func NewProfileRepository(db *sqlx.DB) *Repository {
+// NewProfileRepository 创建资料数据访问仓库。
+func NewProfileRepository(db sqlx.ExtContext) *Repository {
 	return &Repository{db: db}
 }
 
+// WithDB 克隆绑定到指定 sqlx 句柄的新仓储实例，用于事务上下文。
+func (r *Repository) WithDB(db sqlx.ExtContext) *Repository {
+	return &Repository{db: db}
+}
+
+// FindByID 根据用户 ID 查询完整用户资料。
+//
+// 功能：从 users 表查询用户全部字段（含密码哈希），通过 sqlx.GetContext 映射到 auth.User 结构体。
+// 查询结果包含敏感字段 password_hash，但该字段在 API 响应序列化时会被忽略。
+//
+// 参数：
+//   - ctx: context.Context，上下文。
+//   - id: uint64，用户 ID。
+//
+// 返回值：
+//   - *auth.User: 用户完整信息，包含所有数据库字段。
+//   - error: 用户不存在时返回 sql.ErrNoRows。
 func (r *Repository) FindByID(ctx context.Context, id uint64) (*auth.User, error) {
 	var user auth.User
-	if err := r.db.GetContext(ctx, &user, `
+	if err := sqlx.GetContext(ctx, r.db, &user, `
 SELECT id, phone, email, password_hash, nickname, avatar, bio, zg_id, gender, birthday, school, tags_json, created_at, updated_at
 FROM users
 WHERE id = ?
@@ -29,6 +47,21 @@ WHERE id = ?
 	return &user, nil
 }
 
+// Update 动态更新用户资料的部分字段（PATCH 语义）。
+//
+// 功能：根据 ProfilePatchRequest 中非 nil 的字段动态构建 SET 子句。
+// 只更新调用方指定的字段，其他字段保持不变。
+//
+// 参数：
+//   - ctx: context.Context，上下文。
+//   - id: uint64，目标用户 ID。
+//   - req: *ProfilePatchRequest，包含要更新的字段。仅非 nil 的字段会被更新。
+//
+// 返回值：
+//   - error: 数据库执行失败时的错误。
+//
+// 边界情况：
+//   - req 所有字段都为 nil：跳过执行，返回 nil（无实际更新）。
 func (r *Repository) Update(ctx context.Context, id uint64, req *ProfilePatchRequest) error {
 	sets := make([]string, 0, 7)
 	args := make([]interface{}, 0, 8)

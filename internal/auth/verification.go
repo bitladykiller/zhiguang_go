@@ -12,30 +12,119 @@ import (
 )
 
 // 验证码相关 Redis 键前缀。
+//
+// 每种类型使用独立前缀，避免不同场景的验证码键冲突：
+//   - code：存储实际验证码值
+//   - interval：发送间隔锁，防止短时间内重复发送
+//   - daily：每天发送次数计数
+//   - attempts：验证尝试次数，用于暴力破解防护
 const (
 	prefixCode     = "vc:code:"
 	prefixInterval = "vc:interval:"
 	prefixDaily    = "vc:daily:"
 	prefixAttempts = "vc:attempts:"
 )
+// incrAndExpireScript 原子递增键值并在首次递增时设置过期时间。
+//
+// 解决 INCR + 条件 EXPIRE 的竞态条件：
+//   两个并发请求都 INCR 后看到 val > 1，都跳过 EXPIRE，导致键永不过期。
+//   Lua 脚本在 Redis 中原子执行，保证 INCR 和 EXPIRE 不可分割。
+//
+// KEYS[1]：目标键
+// ARGV[1]：过期时间（秒）
+//
+// 返回值：递增后的值
+var incrAndExpireScript = redis.NewScript(`
+local val = redis.call('INCR', KEYS[1])
+if val == 1 then
+    redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return val
+`)
+
+// verifyAndCountScript 原子检查尝试次数 + 递增 + 获取验证码。
+//
+// 解决 Verify 函数中的 TOCTOU 竞态条件：
+//   原实现先 GET 尝试次数再条件 INCR，两个并发请求可以同时通过上限检查。
+//   Lua 脚本将检查和递增合为原子操作，杜绝并发绕过。
+//
+// KEYS[1]：尝试次数键（vc:attempts:{scene}:{identifier}）
+// KEYS[2]：验证码键（vc:code:{scene}:{identifier}）
+// ARGV[1]：最大尝试次数
+// ARGV[2]：尝试次数键过期时间（秒）
+//
+// 返回值：
+//   [1] 尝试次数（递增后），-1 表示已超限
+//   [2] 验证码字符串，空字符串表示不存在
+var verifyAndCountScript = redis.NewScript(`
+local attemptKey = KEYS[1]
+local codeKey = KEYS[2]
+local maxAttempts = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+
+local attempts = tonumber(redis.call('GET', attemptKey) or '0')
+if attempts >= maxAttempts then
+    return {-1, ''}
+end
+
+local val = redis.call('INCR', attemptKey)
+if val == 1 then
+    redis.call('EXPIRE', attemptKey, ttl)
+end
+
+local code = redis.call('GET', codeKey)
+if code then
+    return {val, code}
+end
+return {val, ''}
+`)
 
 // VerificationService 负责管理验证码的完整生命周期。
-// 验证码存储在 Redis 中，依赖 TTL 自动过期。
-// 同时会执行频率限制，包括发送间隔限制和每日发送上限。
+//
+// 功能特性：
+//   - 生成具备密码学安全性的随机数字验证码（crypto/rand）
+//   - Redis 存储 + TTL 自动过期
+//   - 发送间隔限制：防止短信接口被频繁调用造成资损
+//   - 每日发送上限：防止单个标识被大量发送验证码
+//   - 验证尝试次数限制：防暴力枚举
 type VerificationService struct {
 	redis  *redis.Client
 	config *config.VerificationConfig
 }
 
-// NewVerificationService 创建验证码服务。
+// NewVerificationService 创建验证码服务实例。
+//
+// 参数:
+//   - redisClient: Redis 客户端连接，用于验证码的存储、过期和计数
+//   - cfg: 验证码配置，包含有效期、发送间隔、每日上限、验证码长度、最大尝试次数
+//
+// 返回值:
+//   - *VerificationService: 验证码服务实例
 func NewVerificationService(redisClient *redis.Client, cfg *config.VerificationConfig) *VerificationService {
 	return &VerificationService{redis: redisClient, config: cfg}
 }
 
-// SendCode 生成随机数字验证码，写入 Redis，并返回基础元信息。
-// 该过程会执行：
-//   - 发送间隔限制：防止过于频繁发送（默认 60 秒）
-//   - 每日上限限制：限制单个标识每天可发送的次数（默认 10 次）
+// SendCode 生成密码学安全的随机数字验证码，写入 Redis，并返回基础元信息。
+//
+// 执行流程:
+//  1. 发送间隔检查：检查上次发送与当前是否已间隔 config.SendInterval，防止短信轰炸
+//  2. 每日上限检查：检查当天已发送次数是否达到 config.DailyLimit，防止单个标识被大量发送
+//  3. 生成验证码：通过 crypto/rand 生成安全随机数字串
+//  4. Redis Pipeline 原子写入：验证码、间隔锁、日计数+设置过期
+//  5. 重置尝试计数器：新验证码意味着新的尝试配额（防暴力枚举）
+//  6. 打印验证码至标准输出（开发调试用；生产环境应替换为短信/邮件渠道下发）
+//
+// 参数:
+//   - scene: 验证码场景（Registration/Login/PasswordReset 等）
+//   - identifier: 用户标识（手机号或邮箱）
+//
+// 返回值:
+//   - *SendCodeResult: 包含标识符、场景和过期秒数的结果对象
+//   - error: 超过每日上限返回 fmt.Errorf("daily limit exceeded")，Redis 异常也返回 error
+//
+// 边界情况:
+//   - 在发送间隔内调用时不会生成新验证码，但返回与成功相同的结果（避免暴露限流细节给调用方）
+//   - 每日上限计数键（prefixDaily）按日期后缀组织，每天凌晨自动重置
 func (s *VerificationService) SendCode(scene VerificationScene, identifier string) (*SendCodeResult, error) {
 	ctx := context.Background()
 
@@ -63,15 +152,18 @@ func (s *VerificationService) SendCode(scene VerificationScene, identifier strin
 	// 生成验证码
 	code := generateCode(s.config.CodeLength)
 
-	// 通过 pipeline 原子写入 Redis
+	// 通过 pipeline 批量写入 Redis（验证码 + 间隔锁 + 日计数原子递增）
 	codeKey := fmt.Sprintf("%s%s:%s", prefixCode, scene, identifier)
 	pipe := s.redis.Pipeline()
 	pipe.Set(ctx, codeKey, code, s.config.TTL)
 	pipe.Set(ctx, intervalKey, "1", s.config.SendInterval)
-	pipe.Incr(ctx, dailyKey)
-	pipe.Expire(ctx, dailyKey, 24*time.Hour)
 
 	if _, err = pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+
+	// 日计数使用 Lua 脚本原子递增 + 首次设置过期，避免 INCR + EXPIRE 竞态
+	if _, err = incrAndExpireScript.Run(ctx, s.redis, []string{dailyKey}, int(24*time.Hour/time.Second)).Result(); err != nil {
 		return nil, err
 	}
 
@@ -85,37 +177,62 @@ func (s *VerificationService) SendCode(scene VerificationScene, identifier strin
 	return &SendCodeResult{Identifier: identifier, Scene: scene, ExpireSeconds: int(s.config.TTL.Seconds())}, nil
 }
 
-// Verify 使用 Redis 中保存的验证码校验用户输入。
-// 它会统计尝试次数，并在达到 MaxAttempts 后直接锁定。
+// Verify 校验用户输入的验证码是否与 Redis 中保存的一致。
+//
+// 执行流程（全部在 Lua 脚本中原子完成）:
+//  1. 原子检查尝试次数是否达上限 + 递增尝试次数 + 获取验证码
+//  2. 比对用户输入与存储值
+//  3. 校验成功后删除验证码和尝试次数（一次性使用，用完即焚）
+//
+// 原子化原因：
+//   原实现先 GET 尝试次数再条件 INCR，存在 TOCTOU 竞态条件——
+//   两个并发请求可同时通过上限检查，导致暴力枚举超过最大尝试次数。
+//   使用 Lua 脚本将检查、递增和 EXPIRE 合为原子操作，杜绝并发绕过。
+//
+// 参数:
+//   - scene: 验证码场景
+//   - identifier: 用户标识（手机号或邮箱）
+//   - code: 用户输入的验证码
+//
+// 返回值:
+//   - *VerificationCheckResult: 包含成功标志和状态码
+//     - Success=true, Status=StatusSuccess: 验证通过
+//     - Success=false, Status=StatusNotFound: 验证码不存在或已过期
+//     - Success=false, Status=StatusTooManyAttempts: 尝试次数超限
+//     - Success=false, Status=StatusMismatch: 验证码不匹配
+//
+// 边界情况:
+//   - 验证码过期后（Redis TTL 到期自动删除）自动返回 StatusNotFound
+//   - 达到最大尝试次数后即使输入正确验证码也拒绝校验（防暴力破解）
+//   - 每次校验无论结果都递增尝试计数，但成功后会立刻删除计数键
 func (s *VerificationService) Verify(scene VerificationScene, identifier, code string) *VerificationCheckResult {
 	ctx := context.Background()
 	attemptKey := fmt.Sprintf("%s%s:%s", prefixAttempts, scene, identifier)
 	codeKey := fmt.Sprintf("%s%s:%s", prefixCode, scene, identifier)
 
-	// 检查尝试次数限制
-	attempts, err := s.redis.Get(ctx, attemptKey).Int()
-	if err != nil && err != redis.Nil {
-		return fail(StatusNotFound)
-	}
-	if attempts >= s.config.MaxAttempts {
-		return fail(StatusTooManyAttempts)
-	}
+	// 原子操作：检查尝试次数 + 递增 + 获取验证码
+	result, err := verifyAndCountScript.Run(
+		ctx, s.redis,
+		[]string{attemptKey, codeKey},
+		s.config.MaxAttempts, int(s.config.TTL.Seconds()),
+	).StringSlice()
 
-	// 增加尝试次数。这里采用 fail-close 思路，即使后续校验失败也记录本次尝试。
-	s.redis.Incr(ctx, attemptKey)
-	s.redis.Expire(ctx, attemptKey, s.config.TTL)
-
-	// 读取已保存的验证码
-	storedCode, err := s.redis.Get(ctx, codeKey).Result()
-	if err == redis.Nil {
-		return fail(StatusNotFound)
-	}
 	if err != nil {
 		return fail(StatusNotFound)
 	}
 
+	// result[0] = 尝试次数（递增后），"-1" 表示已超限
+	if len(result) < 1 || result[0] == "-1" {
+		return fail(StatusTooManyAttempts)
+	}
+
+	// result[1] = 验证码，空字符串表示不存在或已过期
+	if len(result) < 2 || result[1] == "" {
+		return fail(StatusNotFound)
+	}
+
 	// 比较验证码
-	if storedCode != code {
+	if result[1] != code {
 		return fail(StatusMismatch)
 	}
 
@@ -124,7 +241,22 @@ func (s *VerificationService) Verify(scene VerificationScene, identifier, code s
 	return success()
 }
 
-// generateCode 生成具备密码学安全性的随机数字验证码。
+// generateCode 生成密码学安全的随机数字验证码。
+//
+// 使用 crypto/rand 而非 math/rand 生成随机数，确保不可预测性。
+// 相比 math/rand（伪随机，可用种子预测），crypto/rand 读取操作系统熵池，适合安全关键场景。
+// 具体实现：循环生成长度为 length 的随机数字（0-9），拼接成字符串返回。
+//
+// 参数:
+//   - length: 验证码位数（通常为 4 或 6）
+//
+// 返回值:
+//   - string: 长度为 length 的纯数字字符串
+//
+// 边界情况:
+//   - length <= 0 时返回空字符串（调用方保证传入合法参数）
+//   - crypto/rand 读取失败时 n 为 0，极端情况下可能影响安全性，但 rand.Int 错误已被忽略
+//     （实际生产中 /dev/urandom 极少失败，忽略错误以简化代码）
 func generateCode(length int) string {
 	code := make([]byte, length)
 	for i := range code {
@@ -134,10 +266,21 @@ func generateCode(length int) string {
 	return string(code)
 }
 
+// fail 构造一个失败状态的验证码检查结果。
+//
+// 参数:
+//   - status: 失败原因的状态码（StatusNotFound / StatusMismatch / StatusTooManyAttempts）
+//
+// 返回值:
+//   - *VerificationCheckResult: Success=false，携带指定状态码的结果对象
 func fail(status VerificationCodeStatus) *VerificationCheckResult {
 	return &VerificationCheckResult{Success: false, Status: status}
 }
 
+// success 构造一个成功状态的验证码检查结果。
+//
+// 返回值:
+//   - *VerificationCheckResult: Success=true，Status=StatusSuccess 的结果对象
 func success() *VerificationCheckResult {
 	return &VerificationCheckResult{Success: true, Status: StatusSuccess}
 }

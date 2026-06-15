@@ -1,40 +1,40 @@
-// Package cache 提供热点键识别与多级缓存能力。
+// Package cache 提供热点键识别（HotKeyDetector）能力。
 //
-// HotKeyDetector：使用滑动窗口计数识别高频访问键。
-// 当某个键的访问频次超过阈值时，会动态延长缓存 TTL，
-// 从而降低数据库压力。当前分为 LOW（+20s）、MEDIUM（+60s）、HIGH（+120s）三级。
+// HotKeyDetector：使用本地 map + Redis Hash 实现跨实例滑动窗口热点检测。
+// 每次缓存访问仅递增本地计数（零 Redis IO），每 6 秒批量 flush 到 Redis Hash 完成跨实例聚合。
+// 热度分为三级：
+//   - LOW（+20s）：低热度，QPS 略高于背景水平
+//   - MEDIUM（+60s）：中等热度，QPS 明显高于背景水平
+//   - HIGH（+120s）：高热度，QPS 极高
 //
-// MultiLevelCache：两级缓存（进程内 L1 freecache + 分布式 L2 Redis），
-// 并通过 singleflight 防止缓存击穿。
+// WHY 选用 Hash 而非 ZSET：
+//
+//	ZSET 适合对多个 key 排序（排行榜），而本场景是每个 key 下存 10 个时间窗口的计数，
+//	Hash 的 field→value 模型（窗口编号→访问次数）更自然，无需维护 member 排序开销。
+//
+// WHY 不用每次请求直接写 Redis：
+//
+//	如果每次 Record() 都 HINCRBY，QPS 高时 Redis 压力大（写放大）。
+//	本地 map 先聚合，每 6 秒一次批量 flush，Redis 写入量降低数个数量级。
 package cache
 
 import (
+	"context"
+	"fmt"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/zhiguang/app/pkg/config"
 )
 
-// HotKeyDetector 使用分段滑动窗口识别高频访问键。
-// 每个键的命中数会按多个时间片累计，当总命中数超过阈值后，
-// 会按热度等级延长该键的缓存 TTL。
-//
-// WHY：如果只用一个带 TTL 的简单计数器，计数会在过期时突然归零。
-// 分段窗口能让老数据逐段衰减，因此“最近访问频率”更平滑也更准确。
-type HotKeyDetector struct {
-	config    *config.HotKeyConfig
-	segments  sync.Map // key -> *windowSegments
-	windowDur time.Duration
-	segDur    time.Duration
-	segCount  int
-}
+// hotwinKeyPrefix 是 Redis Hash 键的前缀。
+const hotwinKeyPrefix = "hotwin:"
 
-// windowSegments 保存单个键对应的滑动窗口状态。
-type windowSegments struct {
-	mu        sync.Mutex
-	counts    []int     // hit count per segment
-	startTime time.Time // time of the first segment
-}
+// hotkeyActivePrefix 是 hotkey 标记键的前缀。
+const hotkeyActivePrefix = "hotkey:active:"
 
 // HotKeyLevel 表示键的热度等级。
 type HotKeyLevel int
@@ -46,89 +46,224 @@ const (
 	LevelHigh   HotKeyLevel = 3
 )
 
-// NewHotKeyDetector 根据配置创建热点键探测器。
-func NewHotKeyDetector(cfg *config.HotKeyConfig) *HotKeyDetector {
-	windowDur := time.Duration(cfg.WindowSeconds) * time.Second
-	segDur := time.Duration(cfg.SegmentSeconds) * time.Second
-	segCount := cfg.WindowSeconds / cfg.SegmentSeconds
-	if segCount < 1 {
-		segCount = 1
-	}
+// HotKeyDetector 使用本地 map + Redis Hash 检测跨实例热点键。
+//
+// 并发安全：
+//   - buf 由 sync.Mutex 保护
+//   - levelCache 由 sync.RWMutex 保护（读多写少）
+//   - 后台 goroutine 通过 sync.Once 惰性启动
+type HotKeyDetector struct {
+	config *config.HotKeyConfig
+	redis  *redis.Client
 
+	// 本地计数缓冲：key → 桶编号 → 桶内计数
+	mu  sync.Mutex
+	buf map[string]map[int64]int64
+
+	// 热度等级缓存：key → 热度等级
+	// 每轮 flush 更新，供 getLevel 快速读取
+	levelMu sync.RWMutex
+	levels  map[string]HotKeyLevel
+
+	// 派生字段，由 config 计算得出
+	bucketSize    time.Duration // 每个桶的时长（如 6s）
+	flushInterval time.Duration // flush 间隔
+	statTTL       time.Duration // Redis Hash 的 TTL
+	markTTL       time.Duration // hotkey:active 标记 TTL
+
+	// 生命周期控制
+	startOnce sync.Once
+}
+
+// NewHotKeyDetector 根据配置和 Redis 客户端创建跨实例热点键探测器。
+func NewHotKeyDetector(cfg *config.HotKeyConfig, redisClient *redis.Client) *HotKeyDetector {
 	return &HotKeyDetector{
-		config:    cfg,
-		windowDur: windowDur,
-		segDur:    segDur,
-		segCount:  segCount,
+		config:        cfg,
+		redis:         redisClient,
+		buf:           make(map[string]map[int64]int64),
+		levels:        make(map[string]HotKeyLevel),
+		bucketSize:    time.Duration(cfg.BucketSizeSeconds) * time.Second,
+		flushInterval: time.Duration(cfg.FlushIntervalSeconds) * time.Second,
+		statTTL:       time.Duration(cfg.StatTTLSeconds) * time.Second,
+		markTTL:       time.Duration(cfg.HotMarkTTLSeconds) * time.Second,
 	}
 }
 
-// Record 在当前时间片内为指定键增加一次命中计数。
-// 每次缓存访问（无论是 L1 命中还是 L2 命中）都应调用它来构建频率画像。
+// Record 为指定键在当前时间窗口内增加一次命中计数。
 func (d *HotKeyDetector) Record(key string) {
-	now := time.Now()
-	segIdx := d.segmentIndex(now)
-
-	val, _ := d.segments.LoadOrStore(key, &windowSegments{
-		counts:    make([]int, d.segCount),
-		startTime: now,
+	d.startOnce.Do(func() {
+		go d.flushLoop()
 	})
 
-	ws := val.(*windowSegments)
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
+	bucket := d.currentBucket()
 
-	// 如有必要推进窗口并清理过期时间片
-	d.advanceWindow(ws, now, segIdx)
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
-	// 累加当前时间片计数
-	ws.counts[segIdx]++
+	if d.buf[key] == nil {
+		d.buf[key] = make(map[int64]int64)
+	}
+	d.buf[key][bucket]++
 }
 
-// TtlForPublic 返回公共 feed 缓存键根据热度调整后的 TTL。
-// 它会在基础 TTL 之上按热度等级做延长。
-func (d *HotKeyDetector) TtlForPublic(baseTTL int, key string) int {
-	return d.ttlForLevel(baseTTL, d.getLevel(key), false)
+// currentBucket 返回当前时间对应的桶编号（Unix 秒 / bucketSize）。
+func (d *HotKeyDetector) currentBucket() int64 {
+	return time.Now().Unix() / int64(d.bucketSize.Seconds())
 }
 
-// TtlForMine 返回“我的内容” feed 缓存键根据热度调整后的 TTL。
-// 该类缓存的基础 TTL 可以不同，但延长逻辑相同。
-func (d *HotKeyDetector) TtlForMine(baseTTL int, key string) int {
-	return d.ttlForLevel(baseTTL, d.getLevel(key), true)
+// flushLoop 是后台 flush goroutine 的主循环。
+func (d *HotKeyDetector) flushLoop() {
+	defer func() {
+		if r := recover(); r != nil {
+			go d.flushLoop()
+		}
+	}()
+
+	ticker := time.NewTicker(d.flushInterval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		d.flushOnce()
+	}
 }
 
-// getLevel 根据滑动窗口中的总命中数判断某个键的热度等级。
-func (d *HotKeyDetector) getLevel(key string) HotKeyLevel {
-	val, ok := d.segments.Load(key)
-	if !ok {
-		return LevelCold
+// flushOnce 执行一轮完整的 flush 流程。
+func (d *HotKeyDetector) flushOnce() {
+	snapshot := d.snapshotAndReset()
+	if len(snapshot) == 0 {
+		return
 	}
 
-	ws := val.(*windowSegments)
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
+	ctx := context.Background()
+	nowBucket := d.currentBucket()
 
-	d.advanceWindow(ws, time.Now(), d.segmentIndex(time.Now()))
-
-	total := 0
-	for _, c := range ws.counts {
-		total += c
+	pipe := d.redis.Pipeline()
+	for cacheKey, buckets := range snapshot {
+		statKey := hotwinKeyPrefix + cacheKey
+		for bucket, count := range buckets {
+			pipe.HIncrBy(ctx, statKey, strconv.FormatInt(bucket, 10), count)
+		}
+		for i := int64(d.config.BucketCount); i < int64(d.config.BucketCount)+int64(d.config.BucketCount); i++ {
+			oldBucket := nowBucket - i
+			pipe.HDel(ctx, statKey, strconv.FormatInt(oldBucket, 10))
+		}
+		pipe.Expire(ctx, statKey, d.statTTL)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return
 	}
 
+	newLevels := make(map[string]HotKeyLevel, len(snapshot))
+	for cacheKey := range snapshot {
+		statKey := hotwinKeyPrefix + cacheKey
+
+		values, err := d.redis.HGetAll(ctx, statKey).Result()
+		if err != nil {
+			continue
+		}
+
+		total := d.sumBucketsInWindow(values, nowBucket)
+		level := d.calcLevel(total)
+
+		newLevels[cacheKey] = level
+
+		if level >= LevelLow {
+			d.redis.Set(ctx, hotkeyActivePrefix+cacheKey, "1", d.markTTL)
+		}
+	}
+
+	if len(newLevels) > 0 {
+		d.levelMu.Lock()
+		for k, v := range newLevels {
+			d.levels[k] = v
+		}
+		d.levelMu.Unlock()
+	}
+}
+
+// snapshotAndReset 快照并清空本地 buf，返回快照数据。
+func (d *HotKeyDetector) snapshotAndReset() map[string]map[int64]int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if len(d.buf) == 0 {
+		return nil
+	}
+
+	snapshot := d.buf
+	d.buf = make(map[string]map[int64]int64)
+	return snapshot
+}
+
+// sumBucketsInWindow 从 HGETALL 结果中累加最近 bucketCount 个桶的计数。
+func (d *HotKeyDetector) sumBucketsInWindow(values map[string]string, nowBucket int64) int64 {
+	minBucket := nowBucket - int64(d.config.BucketCount) + 1
+	if minBucket < 0 {
+		minBucket = 0
+	}
+
+	var total int64
+	for field, valStr := range values {
+		bucket, err := strconv.ParseInt(field, 10, 64)
+		if err != nil {
+			continue
+		}
+		if bucket < minBucket || bucket > nowBucket {
+			continue
+		}
+		count, err := strconv.ParseInt(valStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		total += count
+	}
+	return total
+}
+
+// calcLevel 根据总命中数和配置阈值计算热度等级。
+func (d *HotKeyDetector) calcLevel(total int64) HotKeyLevel {
 	switch {
-	case total >= d.config.LevelHigh:
+	case total >= int64(d.config.LevelHigh):
 		return LevelHigh
-	case total >= d.config.LevelMedium:
+	case total >= int64(d.config.LevelMedium):
 		return LevelMedium
-	case total >= d.config.LevelLow:
+	case total >= int64(d.config.LevelLow):
 		return LevelLow
 	default:
 		return LevelCold
 	}
 }
 
-// ttlForLevel 把热度等级映射为最终 TTL。
-func (d *HotKeyDetector) ttlForLevel(baseTTL int, level HotKeyLevel, _ bool) int {
+// TtlForPublic 返回公共缓存键根据热度调整后的 TTL。
+func (d *HotKeyDetector) TtlForPublic(baseTTL int, key string) int {
+	return d.ttlForLevel(baseTTL, d.getLevel(key))
+}
+
+// getLevel 根据本地 levelCache 或 Redis hotkey:active 标记判断热度等级。
+func (d *HotKeyDetector) getLevel(key string) HotKeyLevel {
+	if level, ok := d.readLevelCache(key); ok {
+		return level
+	}
+
+	ctx := context.Background()
+	exists, err := d.redis.Exists(ctx, hotkeyActivePrefix+key).Result()
+	if err == nil && exists > 0 {
+		return LevelMedium
+	}
+
+	return LevelCold
+}
+
+// readLevelCache 从本地 levels 映射中读取热度等级。
+func (d *HotKeyDetector) readLevelCache(key string) (HotKeyLevel, bool) {
+	d.levelMu.RLock()
+	level, ok := d.levels[key]
+	d.levelMu.RUnlock()
+	return level, ok
+}
+
+// ttlForLevel 根据热度等级计算出最终的缓存 TTL。
+func (d *HotKeyDetector) ttlForLevel(baseTTL int, level HotKeyLevel) int {
 	switch level {
 	case LevelHigh:
 		return baseTTL + d.config.ExtendHighSeconds
@@ -141,37 +276,20 @@ func (d *HotKeyDetector) ttlForLevel(baseTTL int, level HotKeyLevel, _ bool) int
 	}
 }
 
-// segmentIndex 把一个时间点映射到窗口中的某个时间片索引。
-func (d *HotKeyDetector) segmentIndex(t time.Time) int {
-	return int(t.UnixNano()/d.segDur.Nanoseconds()) % d.segCount
-}
+var _ fmt.Stringer = (*HotKeyLevel)(nil)
 
-// advanceWindow 清理已经滑出窗口范围的时间片。
-func (d *HotKeyDetector) advanceWindow(ws *windowSegments, now time.Time, currentSeg int) {
-	windowStart := now.Add(-d.windowDur)
-	windowStartSeg := d.segmentIndex(windowStart)
-
-	elapsed := now.Sub(ws.startTime)
-	if elapsed < d.windowDur && windowStartSeg == currentSeg {
-		return
+// String 将 HotKeyLevel 转为可读字符串。
+func (l HotKeyLevel) String() string {
+	switch l {
+	case LevelCold:
+		return "cold"
+	case LevelLow:
+		return "low"
+	case LevelMedium:
+		return "medium"
+	case LevelHigh:
+		return "high"
+	default:
+		return fmt.Sprintf("unknown(%d)", l)
 	}
-
-	// 清理窗口外的时间片
-	for i := 0; i < d.segCount; i++ {
-		isCurrent := (i == currentSeg)
-		inWindow := d.isSegmentInWindow(i, currentSeg, windowStartSeg)
-		if !isCurrent && !inWindow {
-			ws.counts[i] = 0
-		}
-	}
-	ws.startTime = now
-}
-
-// isSegmentInWindow 判断某个时间片是否仍处于当前滑动窗口范围内。
-func (d *HotKeyDetector) isSegmentInWindow(seg, currentSeg, windowStartSeg int) bool {
-	if currentSeg >= windowStartSeg {
-		return seg >= windowStartSeg && seg <= currentSeg
-	}
-	// 窗口在环形缓冲区上发生了回绕
-	return seg >= windowStartSeg || seg <= currentSeg
 }

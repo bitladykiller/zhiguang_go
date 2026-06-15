@@ -10,8 +10,9 @@ import (
 
 // --- [写操作] --- //
 
-// CreateDraft 创建一篇新的知文草稿，并返回其雪花 ID。
+// CreateDraft 创建一篇新的知文草稿，并返回其雪花算法生成的 ID。
 func (s *KnowPostService) CreateDraft(creatorID uint64) (uint64, error) {
+	ctx := context.Background()
 	id := s.idGen.NextID()
 	now := time.Now()
 	post := &KnowPost{
@@ -24,15 +25,15 @@ func (s *KnowPostService) CreateDraft(creatorID uint64) (uint64, error) {
 		CreateTime: now,
 		UpdateTime: now,
 	}
-	if err := s.repo.InsertDraft(post); err != nil {
+	if err := s.repo.InsertDraft(ctx, post); err != nil {
 		return 0, err
 	}
 	return id, nil
 }
 
-// ConfirmContent 在用户上传内容后记录 OSS 对象元数据。
-// 这里采用缓存双删策略：写入前删一次，写入后再删一次。
+// ConfirmContent 在用户上传内容后记录 OSS 对象元数据，采用缓存双删策略。
 func (s *KnowPostService) ConfirmContent(creatorID, id uint64, objectKey, etag, sha256 string, size uint64) error {
+	ctx := context.Background()
 	s.invalidateCache(id)
 
 	post := &KnowPost{
@@ -46,7 +47,7 @@ func (s *KnowPostService) ConfirmContent(creatorID, id uint64, objectKey, etag, 
 		UpdateTime:       time.Now(),
 	}
 
-	affected, err := s.repo.UpdateContent(post)
+	affected, err := s.repo.UpdateContent(ctx, post)
 	if err != nil {
 		return err
 	}
@@ -56,20 +57,12 @@ func (s *KnowPostService) ConfirmContent(creatorID, id uint64, objectKey, etag, 
 
 	s.invalidateCache(id)
 
-	if s.ragIndexer != nil {
-		go func() {
-			if err := s.ragIndexer.EnsureIndexed(id); err != nil {
-				// 这里故意采用尽力而为策略：内容写入成功不能依赖异步建索引是否成功。
-			}
-		}()
-	}
-
 	return nil
 }
 
-// UpdateMetadata 更新标题、标签、可见性等元数据。
-// 同时会写入 outbox 事件，供搜索索引异步同步。
+// UpdateMetadata 更新标题、标签、可见性等元数据，事务内同时写入 outbox 事件。
 func (s *KnowPostService) UpdateMetadata(creatorID, id uint64, req *KnowPostPatchRequest) error {
+	ctx := context.Background()
 	s.invalidateCache(id)
 
 	post := &KnowPost{
@@ -92,8 +85,8 @@ func (s *KnowPostService) UpdateMetadata(creatorID, id uint64, req *KnowPostPatc
 		post.Description = req.Description
 	}
 
-	if err := s.runKnowPostTx(id, outboxTypeKnowPostMetadataUpdated, func(txRepo *KnowPostRepository) error {
-		affected, err := txRepo.UpdateMetadata(post)
+	if err := s.runKnowPostTx(ctx, id, outboxTypeKnowPostMetadataUpdated, func(txRepo *KnowPostRepository) error {
+		affected, err := txRepo.UpdateMetadata(ctx, post)
 		if err != nil {
 			return err
 		}
@@ -110,10 +103,11 @@ func (s *KnowPostService) UpdateMetadata(creatorID, id uint64, req *KnowPostPatc
 	return nil
 }
 
-// Publish 把草稿状态流转为已发布。
+// Publish 把知文状态从草稿流转为已发布。
 func (s *KnowPostService) Publish(creatorID, id uint64) error {
-	if err := s.runKnowPostTx(id, outboxTypeKnowPostPublished, func(txRepo *KnowPostRepository) error {
-		affected, err := txRepo.Publish(id, creatorID)
+	ctx := context.Background()
+	if err := s.runKnowPostTx(ctx, id, outboxTypeKnowPostPublished, func(txRepo *KnowPostRepository) error {
+		affected, err := txRepo.Publish(ctx, id, creatorID)
 		if err != nil {
 			return err
 		}
@@ -127,18 +121,15 @@ func (s *KnowPostService) Publish(creatorID, id uint64) error {
 	s.invalidateCache(id)
 	s.invalidateFeedCaches(id, creatorID)
 
-	if s.ragIndexer != nil {
-		go func() { _ = s.ragIndexer.EnsureIndexed(id) }()
-	}
-
 	return nil
 }
 
-// UpdateTop 更新置顶标记。
+// UpdateTop 更新知文的置顶标记。
 func (s *KnowPostService) UpdateTop(creatorID, id uint64, isTop bool) error {
+	ctx := context.Background()
 	s.invalidateCache(id)
-	if err := s.runKnowPostTx(id, outboxTypeKnowPostTopUpdated, func(txRepo *KnowPostRepository) error {
-		affected, err := txRepo.UpdateTop(id, creatorID, isTop)
+	if err := s.runKnowPostTx(ctx, id, outboxTypeKnowPostTopUpdated, func(txRepo *KnowPostRepository) error {
+		affected, err := txRepo.UpdateTop(ctx, id, creatorID, isTop)
 		if err != nil {
 			return err
 		}
@@ -154,14 +145,15 @@ func (s *KnowPostService) UpdateTop(creatorID, id uint64, isTop bool) error {
 	return nil
 }
 
-// UpdateVisibility 修改可见性设置。
+// UpdateVisibility 修改知文的可见性设置。
 func (s *KnowPostService) UpdateVisibility(creatorID, id uint64, visible string) error {
+	ctx := context.Background()
 	if !isValidVisible(visible) {
 		return errcode.ErrBadRequest.WithMsg("invalid visibility value")
 	}
 	s.invalidateCache(id)
-	if err := s.runKnowPostTx(id, outboxTypeKnowPostVisibilityUpdated, func(txRepo *KnowPostRepository) error {
-		affected, err := txRepo.UpdateVisibility(id, creatorID, visible)
+	if err := s.runKnowPostTx(ctx, id, outboxTypeKnowPostVisibilityUpdated, func(txRepo *KnowPostRepository) error {
+		affected, err := txRepo.UpdateVisibility(ctx, id, creatorID, visible)
 		if err != nil {
 			return err
 		}
@@ -179,9 +171,10 @@ func (s *KnowPostService) UpdateVisibility(creatorID, id uint64, visible string)
 
 // Delete 对知文执行软删除。
 func (s *KnowPostService) Delete(creatorID, id uint64) error {
+	ctx := context.Background()
 	s.invalidateCache(id)
-	if err := s.runKnowPostTx(id, outboxTypeKnowPostDeleted, func(txRepo *KnowPostRepository) error {
-		affected, err := txRepo.SoftDelete(id, creatorID)
+	if err := s.runKnowPostTx(ctx, id, outboxTypeKnowPostDeleted, func(txRepo *KnowPostRepository) error {
+		affected, err := txRepo.SoftDelete(ctx, id, creatorID)
 		if err != nil {
 			return err
 		}
@@ -198,17 +191,19 @@ func (s *KnowPostService) Delete(creatorID, id uint64) error {
 	return nil
 }
 
-func (s *KnowPostService) writeOutboxEvent(repo *KnowPostRepository, id uint64, aggType, eventType string, payloadData interface{}) error {
+// writeOutboxEvent 在事务内写入 outbox 事件消息。
+func (s *KnowPostService) writeOutboxEvent(ctx context.Context, repo *KnowPostRepository, id uint64, aggType, eventType string, payloadData interface{}) error {
 	outID := s.idGen.NextID()
 	payload, err := json.Marshal(payloadData)
 	if err != nil {
 		return err
 	}
-	return repo.InsertOutbox(outID, aggType, &id, eventType, string(payload))
+	return repo.InsertOutbox(ctx, outID, aggType, &id, eventType, string(payload))
 }
 
-func (s *KnowPostService) runKnowPostTx(id uint64, eventType string, mutate func(txRepo *KnowPostRepository) error) error {
-	tx, err := s.db.BeginTxx(context.Background(), nil)
+// runKnowPostTx 在数据库事务中执行业务变更和 outbox 事件写入（Transactional Outbox Pattern）。
+func (s *KnowPostService) runKnowPostTx(ctx context.Context, id uint64, eventType string, mutate func(txRepo *KnowPostRepository) error) error {
+	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -224,9 +219,10 @@ func (s *KnowPostService) runKnowPostTx(id uint64, eventType string, mutate func
 		return err
 	}
 
-	if err := s.writeOutboxEvent(txRepo, id, "knowpost", eventType, map[string]interface{}{
+	if err := s.writeOutboxEvent(ctx, txRepo, id, "knowpost", eventType, map[string]interface{}{
 		"entity": "knowpost",
 		"id":     id,
+		"op":     knowPostOutboxOp(eventType),
 		"type":   eventType,
 	}); err != nil {
 		_ = tx.Rollback()
@@ -234,4 +230,11 @@ func (s *KnowPostService) runKnowPostTx(id uint64, eventType string, mutate func
 	}
 
 	return tx.Commit()
+}
+
+func knowPostOutboxOp(eventType string) string {
+	if eventType == outboxTypeKnowPostDeleted {
+		return "delete"
+	}
+	return "upsert"
 }

@@ -1,6 +1,7 @@
 package knowpost
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -8,22 +9,23 @@ import (
 )
 
 // KnowPostRepository 封装 know_posts 相关的全部数据库操作。
-// 它基于 sqlx 构造查询，并向服务层返回领域模型或查询结果。
+// 使用 sqlx.ExtContext 接口，同时支持 *sqlx.DB（普通连接）和 *sqlx.Tx（事务）。
 type KnowPostRepository struct {
-	db sqlx.Ext
+	db sqlx.ExtContext
 }
 
-func NewKnowPostRepository(db *sqlx.DB) *KnowPostRepository {
+func NewKnowPostRepository(db sqlx.ExtContext) *KnowPostRepository {
 	return &KnowPostRepository{db: db}
 }
 
-// WithDB 把仓储重新绑定到指定 DB 句柄上，通常用于事务上下文。
-func (r *KnowPostRepository) WithDB(db sqlx.Ext) *KnowPostRepository {
+// WithDB 克隆一个绑定到指定 sqlx 句柄的新仓储实例，用于事务上下文。
+func (r *KnowPostRepository) WithDB(db sqlx.ExtContext) *KnowPostRepository {
 	return &KnowPostRepository{db: db}
 }
 
-func (r *KnowPostRepository) InsertDraft(post *KnowPost) error {
-	_, err := sqlx.NamedExec(r.db, `
+// InsertDraft 插入知文草稿，使用 sqlx.NamedExecContext 按结构体字段名绑定参数。
+func (r *KnowPostRepository) InsertDraft(ctx context.Context, post *KnowPost) error {
+	_, err := sqlx.NamedExecContext(ctx, r.db, `
 INSERT INTO know_posts (
     id, tag_id, tags, title, description, content_url, content_object_key, content_etag, content_size, content_sha256,
     creator_id, is_top, type, visible, img_urls, video_url, status, create_time, update_time, publish_time
@@ -34,8 +36,9 @@ INSERT INTO know_posts (
 	return err
 }
 
-func (r *KnowPostRepository) UpdateContent(post *KnowPost) (int64, error) {
-	result, err := r.db.Exec(
+// UpdateContent 更新内容元数据，WHERE id = ? AND creator_id = ? 确保权限。
+func (r *KnowPostRepository) UpdateContent(ctx context.Context, post *KnowPost) (int64, error) {
+	result, err := r.db.ExecContext(ctx,
 		`UPDATE know_posts
 		 SET content_object_key = ?, content_etag = ?, content_size = ?, content_sha256 = ?, content_url = ?, update_time = ?
 		 WHERE id = ? AND creator_id = ?`,
@@ -47,7 +50,8 @@ func (r *KnowPostRepository) UpdateContent(post *KnowPost) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (r *KnowPostRepository) UpdateMetadata(post *KnowPost) (int64, error) {
+// UpdateMetadata 动态构建 SET 子句，仅更新非零/非空字段。
+func (r *KnowPostRepository) UpdateMetadata(ctx context.Context, post *KnowPost) (int64, error) {
 	sets := []string{"update_time = ?"}
 	args := []interface{}{time.Now()}
 	if post.Title != nil {
@@ -80,7 +84,7 @@ func (r *KnowPostRepository) UpdateMetadata(post *KnowPost) (int64, error) {
 	}
 
 	args = append(args, post.ID, post.CreatorID)
-	result, err := r.db.Exec(
+	result, err := r.db.ExecContext(ctx,
 		"UPDATE know_posts SET "+strings.Join(sets, ", ")+" WHERE id = ? AND creator_id = ?",
 		args...,
 	)
@@ -90,9 +94,10 @@ func (r *KnowPostRepository) UpdateMetadata(post *KnowPost) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (r *KnowPostRepository) Publish(id, creatorID uint64) (int64, error) {
+// Publish 草稿→已发布，WHERE 含 AND status = 'draft' 防止重复发布。
+func (r *KnowPostRepository) Publish(ctx context.Context, id, creatorID uint64) (int64, error) {
 	now := time.Now()
-	result, err := r.db.Exec(
+	result, err := r.db.ExecContext(ctx,
 		"UPDATE know_posts SET status = ?, publish_time = ?, update_time = ? WHERE id = ? AND creator_id = ? AND status = ?",
 		"published", now, now, id, creatorID, "draft",
 	)
@@ -102,12 +107,13 @@ func (r *KnowPostRepository) Publish(id, creatorID uint64) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (r *KnowPostRepository) UpdateTop(id, creatorID uint64, isTop bool) (int64, error) {
+// UpdateTop 更新置顶标记。
+func (r *KnowPostRepository) UpdateTop(ctx context.Context, id, creatorID uint64, isTop bool) (int64, error) {
 	topVal := 0
 	if isTop {
 		topVal = 1
 	}
-	result, err := r.db.Exec(
+	result, err := r.db.ExecContext(ctx,
 		"UPDATE know_posts SET is_top = ?, update_time = ? WHERE id = ? AND creator_id = ?",
 		topVal, time.Now(), id, creatorID,
 	)
@@ -117,8 +123,9 @@ func (r *KnowPostRepository) UpdateTop(id, creatorID uint64, isTop bool) (int64,
 	return result.RowsAffected()
 }
 
-func (r *KnowPostRepository) UpdateVisibility(id, creatorID uint64, visible string) (int64, error) {
-	result, err := r.db.Exec(
+// UpdateVisibility 更新可见性。
+func (r *KnowPostRepository) UpdateVisibility(ctx context.Context, id, creatorID uint64, visible string) (int64, error) {
+	result, err := r.db.ExecContext(ctx,
 		"UPDATE know_posts SET visible = ?, update_time = ? WHERE id = ? AND creator_id = ?",
 		visible, time.Now(), id, creatorID,
 	)
@@ -128,8 +135,9 @@ func (r *KnowPostRepository) UpdateVisibility(id, creatorID uint64, visible stri
 	return result.RowsAffected()
 }
 
-func (r *KnowPostRepository) SoftDelete(id, creatorID uint64) (int64, error) {
-	result, err := r.db.Exec(
+// SoftDelete 软删除（status → "deleted"）。
+func (r *KnowPostRepository) SoftDelete(ctx context.Context, id, creatorID uint64) (int64, error) {
+	result, err := r.db.ExecContext(ctx,
 		"UPDATE know_posts SET status = ?, update_time = ? WHERE id = ? AND creator_id = ?",
 		"deleted", time.Now(), id, creatorID,
 	)
@@ -139,9 +147,10 @@ func (r *KnowPostRepository) SoftDelete(id, creatorID uint64) (int64, error) {
 	return result.RowsAffected()
 }
 
-func (r *KnowPostRepository) FindDetailByID(id uint64) (*KnowPostDetailRow, error) {
+// FindDetailByID 查询详情，LEFT JOIN users 获取作者信息，使用 sqlx.GetContext。
+func (r *KnowPostRepository) FindDetailByID(ctx context.Context, id uint64) (*KnowPostDetailRow, error) {
 	var row KnowPostDetailRow
-	err := sqlx.Get(r.db, &row, `
+	err := sqlx.GetContext(ctx, r.db, &row, `
 SELECT
     know_posts.id,
     know_posts.title,
@@ -168,9 +177,10 @@ WHERE know_posts.id = ?
 	return &row, nil
 }
 
-func (r *KnowPostRepository) ListFeedPublic(limit, offset int) ([]KnowPostFeedRow, error) {
+// ListFeedPublic 分页查询已发布的公开知文，使用 sqlx.SelectContext。
+func (r *KnowPostRepository) ListFeedPublic(ctx context.Context, limit, offset int) ([]KnowPostFeedRow, error) {
 	var rows []KnowPostFeedRow
-	err := sqlx.Select(r.db, &rows, `
+	err := sqlx.SelectContext(ctx, r.db, &rows, `
 SELECT
     know_posts.id,
     know_posts.title,
@@ -189,9 +199,10 @@ LIMIT ? OFFSET ?
 	return rows, err
 }
 
-func (r *KnowPostRepository) ListMyPublished(userID uint64, limit, offset int) ([]KnowPostFeedRow, error) {
+// ListMyPublished 分页查询某用户的已发布知文，使用 sqlx.SelectContext。
+func (r *KnowPostRepository) ListMyPublished(ctx context.Context, userID uint64, limit, offset int) ([]KnowPostFeedRow, error) {
 	var rows []KnowPostFeedRow
-	err := sqlx.Select(r.db, &rows, `
+	err := sqlx.SelectContext(ctx, r.db, &rows, `
 SELECT
     know_posts.id,
     know_posts.title,
@@ -211,8 +222,9 @@ LIMIT ? OFFSET ?
 	return rows, err
 }
 
-func (r *KnowPostRepository) InsertOutbox(id uint64, aggType string, aggID *uint64, eventType, payload string) error {
-	_, err := r.db.Exec(
+// InsertOutbox 写入 outbox 事务消息，使用 ExecContext。
+func (r *KnowPostRepository) InsertOutbox(ctx context.Context, id uint64, aggType string, aggID *uint64, eventType, payload string) error {
+	_, err := r.db.ExecContext(ctx,
 		"INSERT INTO outbox (id, aggregate_type, aggregate_id, type, payload) VALUES (?, ?, ?, ?, ?)",
 		id, aggType, aggID, eventType, payload,
 	)
