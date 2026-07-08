@@ -1,22 +1,12 @@
-// Package middleware 提供一组 Gin 中间件组件：
-//   - JWT 鉴权（提取并校验 Bearer Token）
-//   - CORS（跨域资源共享）
-//   - 请求日志（基于 zap 的结构化日志）
-//
-// 使用方式：
-//
-//	r.Use(middleware.LoggerMiddleware(logger))
-//	r.Use(middleware.CorsMiddleware())
-//	r.Use(middleware.OptionalAuthMiddleware(jwtSvc))
-//
-// GET /api/v1/me 这类要求登录的接口可以用 AuthMiddleware 单独包裹。
+// Package middleware 提供一组 Gin 中间件组件。
 package middleware
 
 import (
-	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/zhiguang/app/pkg/errcode"
+	"github.com/zhiguang/app/pkg/response"
 )
 
 // TokenClaims 是鉴权中间件要求 JWT Claims 实现的最小接口。
@@ -80,19 +70,13 @@ func AuthMiddleware(validator TokenValidator) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := extractBearerToken(c)
 		if token == "" {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"code":    401,
-				"message": "missing authorization header",
-			})
+			response.Abort(c, errcode.ErrUnauthorized.WithMsg("missing authorization header"))
 			return
 		}
 
 		claims, err := validator.ValidateToken(token)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"code":    401,
-				"message": "invalid or expired token",
-			})
+			response.Abort(c, errcode.ErrUnauthorized.WithMsg("invalid or expired token"))
 			return
 		}
 

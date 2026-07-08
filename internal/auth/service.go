@@ -2,9 +2,7 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
-	"math/big"
 	"regexp"
 	"strings"
 	"time"
@@ -14,7 +12,13 @@ import (
 	"github.com/zhiguang/app/pkg/config"
 	"github.com/zhiguang/app/pkg/errcode"
 	"github.com/zhiguang/app/pkg/redislock"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	phoneRegex = regexp.MustCompile(`^1[3-9]\d{9}$`)
+	emailRegex = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
 )
 
 // AuthService 编排整个鉴权域的业务流程：
@@ -32,6 +36,8 @@ type AuthService struct {
 	cfg                  *config.AuthConfig
 	refreshLockOptions   redislock.Options
 	refreshLockRetryWait time.Duration
+	refreshLockTimeout   time.Duration
+	logger               *zap.Logger
 }
 
 // NewAuthService 使用完整依赖创建 AuthService。
@@ -50,7 +56,11 @@ func NewAuthService(
 	tokenStore RefreshTokenStore,
 	redisClient *redis.Client,
 	cfg *config.AuthConfig,
+	logger *zap.Logger,
 ) *AuthService {
+	if logger == nil {
+		logger = zap.L()
+	}
 	return &AuthService{
 		repo:                 repo,
 		verifSvc:             verifSvc,
@@ -60,6 +70,8 @@ func NewAuthService(
 		cfg:                  cfg,
 		refreshLockOptions:   refreshSessionLockOptions(cfg),
 		refreshLockRetryWait: refreshSessionRetryInterval(cfg),
+		refreshLockTimeout:   refreshSessionLockTimeout(cfg),
+		logger:               logger,
 	}
 }
 
@@ -103,7 +115,8 @@ func (s *AuthService) SendCode(ctx context.Context, req *SendCodeRequest) (SendC
 
 	result, err := s.verifSvc.SendCode(ctx, req.Scene, normalized)
 	if err != nil {
-		return SendCodeResponse{}, errcode.ErrInternal.WithMsg(err.Error())
+		s.logger.Error("发送验证码失败", zap.String("scene", string(req.Scene)), zap.String("identifier", normalized), zap.Error(err))
+		return SendCodeResponse{}, errcode.ErrInternal.WithMsg("发送验证码失败")
 	}
 
 	return SendCodeResponse{
@@ -164,14 +177,15 @@ func (s *AuthService) Register(ctx context.Context, req *RegisterRequest, client
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), s.cfg.Password.BcryptCost)
 		if err != nil {
-			return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to hash password")
+			s.logger.Error("密码哈希失败", zap.String("identifier", normalized), zap.Error(err))
+			return AuthResponse{}, errcode.ErrInternal.WithMsg("密码哈希失败")
 		}
 		h := string(hash)
 		passwordHash = &h
 	}
 
 	user := &User{
-		Nickname:     generateNickname(),
+		Nickname:     generateNickname(s.logger),
 		PasswordHash: passwordHash,
 	}
 	switch req.IdentifierType {
@@ -182,16 +196,19 @@ func (s *AuthService) Register(ctx context.Context, req *RegisterRequest, client
 	}
 
 	if err := s.repo.CreateUser(ctx, user); err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to create user")
+		s.logger.Error("创建用户失败", zap.String("identifier", normalized), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("创建用户失败")
 	}
 
 	tokenPair, err := s.jwtSvc.IssueTokenPair(user)
 	if err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to issue tokens")
+		s.logger.Error("颁发令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("颁发令牌失败")
 	}
 
-	if err := s.tokenStore.StoreToken(user.ID, tokenPair.RefreshTokenID, s.cfg.Jwt.RefreshTokenTTL); err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to persist refresh token")
+	if err := s.tokenStore.StoreToken(ctx, user.ID, tokenPair.RefreshTokenID, s.cfg.Jwt.RefreshTokenTTL); err != nil {
+		s.logger.Error("持久化刷新令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("持久化刷新令牌失败")
 	}
 	s.recordLoginLog(ctx, user.ID, normalized, "REGISTER", LoginStatusSuccess, clientInfo)
 
@@ -239,6 +256,7 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest, clientInfo C
 
 	user, err := s.repo.FindUserByIdentifier(ctx, req.IdentifierType, normalized)
 	if err != nil {
+		s.logger.Warn("登录查找用户失败", zap.String("identifier", normalized), zap.Error(err))
 		return AuthResponse{}, errcode.ErrIdentifierNotFound
 	}
 
@@ -256,6 +274,7 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest, clientInfo C
 			return AuthResponse{}, errcode.ErrInvalidCredentials
 		}
 		if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(req.Password)); err != nil {
+			s.logger.Warn("密码登录失败：密码不匹配", zap.Uint64("userID", user.ID), zap.String("identifier", normalized), zap.String("ip", clientInfo.IP), zap.Error(err))
 			s.recordLoginLog(ctx, user.ID, normalized, channel, LoginStatusFailed, clientInfo)
 			return AuthResponse{}, errcode.ErrInvalidCredentials
 		}
@@ -263,11 +282,13 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest, clientInfo C
 
 	tokenPair, err := s.jwtSvc.IssueTokenPair(user)
 	if err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to issue tokens")
+		s.logger.Error("颁发令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("颁发令牌失败")
 	}
 
-	if err := s.tokenStore.StoreToken(user.ID, tokenPair.RefreshTokenID, s.cfg.Jwt.RefreshTokenTTL); err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to persist refresh token")
+	if err := s.tokenStore.StoreToken(ctx, user.ID, tokenPair.RefreshTokenID, s.cfg.Jwt.RefreshTokenTTL); err != nil {
+		s.logger.Error("持久化刷新令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("持久化刷新令牌失败")
 	}
 	s.recordLoginLog(ctx, user.ID, normalized, channel, LoginStatusSuccess, clientInfo)
 
@@ -311,30 +332,34 @@ func (s *AuthService) Refresh(ctx context.Context, req *TokenRefreshRequest) (Au
 	if !ok || jwtClaims.TokenKind != "refresh" {
 		return AuthResponse{}, errcode.ErrRefreshTokenInvalid
 	}
-	lock, appErr := s.acquireRefreshSessionLock(ctx, jwtClaims.UID)
+	_, release, appErr := s.acquireRefreshSessionLock(ctx, jwtClaims.UID)
 	if appErr != nil {
 		return AuthResponse{}, appErr
 	}
-	defer lock.Release()
-	if !s.tokenStore.IsTokenValid(jwtClaims.UID, jwtClaims.ID) {
+	defer release()
+	if !s.tokenStore.IsTokenValid(ctx, jwtClaims.UID, jwtClaims.ID) {
 		return AuthResponse{}, errcode.ErrRefreshTokenInvalid
 	}
 
-	if err := s.tokenStore.RevokeToken(jwtClaims.UID, jwtClaims.ID); err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to revoke refresh token")
+	if err := s.tokenStore.RevokeToken(ctx, jwtClaims.UID, jwtClaims.ID); err != nil {
+		s.logger.Error("吊销刷新令牌失败", zap.Uint64("userID", jwtClaims.UID), zap.String("tokenID", jwtClaims.ID), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("吊销刷新令牌失败")
 	}
 
 	user, err := s.repo.FindUserByID(ctx, claims.UserID())
 	if err != nil {
+		s.logger.Warn("Refresh查找用户失败", zap.Uint64("userID", claims.UserID()), zap.Error(err))
 		return AuthResponse{}, errcode.ErrIdentifierNotFound
 	}
 
 	tokenPair, err := s.jwtSvc.IssueTokenPair(user)
 	if err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to issue tokens")
+		s.logger.Error("颁发令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("颁发令牌失败")
 	}
-	if err := s.tokenStore.StoreToken(user.ID, tokenPair.RefreshTokenID, s.cfg.Jwt.RefreshTokenTTL); err != nil {
-		return AuthResponse{}, errcode.ErrInternal.WithMsg("failed to persist refresh token")
+	if err := s.tokenStore.StoreToken(ctx, user.ID, tokenPair.RefreshTokenID, s.cfg.Jwt.RefreshTokenTTL); err != nil {
+		s.logger.Error("持久化刷新令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("持久化刷新令牌失败")
 	}
 
 	return AuthResponse{
@@ -350,13 +375,15 @@ func (s *AuthService) Refresh(ctx context.Context, req *TokenRefreshRequest) (Au
 //
 // 参数：
 //   - req: 包含需要吊销的 refresh token 的请求
-func (s *AuthService) Logout(_ context.Context, req *TokenRefreshRequest) {
+func (s *AuthService) Logout(ctx context.Context, req *TokenRefreshRequest) {
 	claims, err := s.jwtSvc.ValidateToken(req.RefreshToken)
 	if err != nil || claims.TokenType() != "refresh" {
 		return
 	}
 	if jwtClaims, ok := claims.(*JwtClaims); ok {
-		s.tokenStore.RevokeToken(jwtClaims.UID, jwtClaims.ID)
+		if err := s.tokenStore.RevokeToken(ctx, jwtClaims.UID, jwtClaims.ID); err != nil {
+			s.logger.Warn("登出时吊销刷新令牌失败", zap.Uint64("userID", jwtClaims.UID), zap.String("tokenID", jwtClaims.ID), zap.Error(err))
+		}
 	}
 }
 
@@ -385,6 +412,7 @@ func (s *AuthService) ResetPassword(ctx context.Context, req *PasswordResetReque
 
 	user, err := s.repo.FindUserByIdentifier(ctx, req.IdentifierType, normalized)
 	if err != nil {
+		s.logger.Warn("重置密码查找用户失败", zap.String("identifier", normalized), zap.Error(err))
 		return errcode.ErrIdentifierNotFound
 	}
 
@@ -399,20 +427,23 @@ func (s *AuthService) ResetPassword(ctx context.Context, req *PasswordResetReque
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), s.cfg.Password.BcryptCost)
 	if err != nil {
-		return errcode.ErrInternal.WithMsg("failed to hash password")
+		s.logger.Error("密码哈希失败", zap.Error(err))
+		return errcode.ErrInternal.WithMsg("密码哈希失败")
 	}
 
-	lock, appErr := s.acquireRefreshSessionLock(ctx, user.ID)
+	_, release, appErr := s.acquireRefreshSessionLock(ctx, user.ID)
 	if appErr != nil {
 		return appErr
 	}
-	defer lock.Release()
+	defer release()
 
 	if err := s.repo.UpdatePassword(ctx, user.ID, string(hash)); err != nil {
-		return errcode.ErrInternal.WithMsg("failed to update password")
+		s.logger.Error("更新密码失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return errcode.ErrInternal.WithMsg("更新密码失败")
 	}
-	if err := s.tokenStore.RevokeAll(user.ID); err != nil {
-		return errcode.ErrInternal.WithMsg("failed to revoke refresh tokens")
+	if err := s.tokenStore.RevokeAll(ctx, user.ID); err != nil {
+		s.logger.Error("吊销刷新令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
+		return errcode.ErrInternal.WithMsg("吊销刷新令牌失败")
 	}
 	return nil
 }
@@ -421,26 +452,36 @@ func (s *AuthService) ResetPassword(ctx context.Context, req *PasswordResetReque
 //
 // WHY 抽成单独辅助函数：
 //   - Refresh 与 ResetPassword 需要共享同一把 user 级别锁，避免策略漂移。
-//   - 错误统一映射为内部错误，业务流程只关注“是否拿到锁”。
-func (s *AuthService) acquireRefreshSessionLock(ctx context.Context, userID uint64) (*redislock.Lock, *errcode.AppError) {
+//   - 错误统一映射为内部错误，业务流程只关注"是否拿到锁"。
+func (s *AuthService) acquireRefreshSessionLock(ctx context.Context, userID uint64) (*redislock.Lock, context.CancelFunc, *errcode.AppError) {
 	if s.redis == nil {
-		return nil, errcode.ErrInternal.WithMsg("redis client is unavailable")
+		return nil, nil, errcode.ErrInternal.WithMsg("Redis 客户端不可用")
 	}
-	if ctx == nil {
-		ctx = context.Background()
+
+	acquireCtx := ctx
+	var cancel context.CancelFunc
+	if s.refreshLockTimeout > 0 {
+		acquireCtx, cancel = context.WithTimeout(ctx, s.refreshLockTimeout)
 	}
 
 	lock, err := redislock.AcquireWithRetry(
-		ctx,
+		acquireCtx,
 		s.redis,
 		refreshSessionLockKey(userID),
 		s.refreshLockOptions,
 		s.refreshLockRetryWait,
+		s.logger,
 	)
-	if err != nil {
-		return nil, errcode.ErrInternal.WithMsg("failed to acquire refresh session lock")
+	if cancel != nil {
+		cancel()
 	}
-	return lock, nil
+	if err != nil {
+		s.logger.Error("获取刷新会话锁失败", zap.Uint64("userID", userID), zap.Error(err))
+		return nil, nil, errcode.ErrInternal.WithMsg("获取刷新会话锁失败")
+	}
+	return lock, func() {
+		lock.Release()
+	}, nil
 }
 
 // CurrentUser 返回当前登录用户的资料。
@@ -454,6 +495,7 @@ func (s *AuthService) acquireRefreshSessionLock(ctx context.Context, userID uint
 func (s *AuthService) CurrentUser(ctx context.Context, userID uint64) (AuthUserResponse, *errcode.AppError) {
 	user, err := s.repo.FindUserByID(ctx, userID)
 	if err != nil {
+		s.logger.Warn("CurrentUser查找用户失败", zap.Uint64("userID", userID), zap.Error(err))
 		return AuthUserResponse{}, errcode.ErrIdentifierNotFound
 	}
 	return mapUserToResponse(user), nil
@@ -500,22 +542,18 @@ func (s *AuthService) recordLoginLog(ctx context.Context, userID uint64, identif
 //   - 邮箱不匹配标准邮箱正则
 //
 // 函数调用说明：
-//   - regexp.MatchString(pattern, s):
-//     Go 的 regexp 包。检查字符串 s 是否匹配正则表达式 pattern。
-//     注意：该函数会编译正则，每次调用都编译。在生产热门路径上
-//     应该使用 regexp.MustCompile 预编译以提高性能。
-//     这里因为不是高频调用，所以使用了方便的 MatchString 快捷方式。
+//   - phoneRegex.MatchString(identifier):
+//     使用包级别预编译的 regexp.MustCompile 正则。
+//     预编译在包初始化时完成，避免每次调用时重新编译正则表达式。
 func validateIdentifier(idType IdentifierType, identifier string) error {
 	switch idType {
 	case IdentifierPhone:
-		matched, _ := regexp.MatchString(`^1[3-9]\d{9}$`, identifier)
-		if !matched {
-			return fmt.Errorf("invalid phone number format")
+		if !phoneRegex.MatchString(identifier) {
+			return fmt.Errorf("手机号格式无效")
 		}
 	case IdentifierEmail:
-		matched, _ := regexp.MatchString(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`, identifier)
-		if !matched {
-			return fmt.Errorf("invalid email format")
+		if !emailRegex.MatchString(identifier) {
+			return fmt.Errorf("邮箱格式无效")
 		}
 	}
 	return nil
@@ -535,7 +573,7 @@ func validateIdentifier(idType IdentifierType, identifier string) error {
 //   - unicode.IsDigit(ch): 判断字符是否为十进制数字（0-9）。
 func validatePassword(password string, cfg config.PasswordConfig) error {
 	if len(password) < cfg.MinLength {
-		return fmt.Errorf("password must be at least %d characters", cfg.MinLength)
+		return fmt.Errorf("密码长度至少为 %d 个字符", cfg.MinLength)
 	}
 	hasLetter, hasDigit := false, false
 	for _, ch := range password {
@@ -547,10 +585,10 @@ func validatePassword(password string, cfg config.PasswordConfig) error {
 		}
 	}
 	if !hasLetter {
-		return fmt.Errorf("password must contain at least one letter")
+		return fmt.Errorf("密码必须包含至少一个字母")
 	}
 	if !hasDigit {
-		return fmt.Errorf("password must contain at least one digit")
+		return fmt.Errorf("密码必须包含至少一个数字")
 	}
 	return nil
 }
@@ -608,12 +646,16 @@ func ensureVerificationSuccess(result *VerificationCheckResult) *errcode.AppErro
 //   - charset[n.Int64()]:
 //     用生成的随机数从字符集中选出一个字符。
 //     循环 8 次，生成 8 位随机字符组成后缀。
-func generateNickname() string {
+func generateNickname(logger *zap.Logger) string {
 	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
 	suffix := make([]byte, 8)
 	for i := range suffix {
-		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
-		suffix[i] = charset[n.Int64()]
+		n, err := randomInt(int64(len(charset)))
+		if err != nil {
+			logger.Warn("生成昵称安全随机数失败", zap.Error(err))
+			n = 0
+		}
+		suffix[i] = charset[n]
 	}
 	return "知光用户" + string(suffix)
 }
@@ -628,12 +670,12 @@ func mapUserToResponse(user *User) AuthUserResponse {
 		Nickname: user.Nickname,
 		Avatar:   user.Avatar,
 		Phone:    user.Phone,
-		ZgId:     user.ZgId,
+		ZgId:     user.ZgID,
 		Birthday: user.Birthday,
 		School:   user.School,
 		Bio:      user.Bio,
 		Gender:   user.Gender,
-		TagsJson: user.TagsJson,
+		TagsJson: user.TagsJSON,
 	}
 }
 
