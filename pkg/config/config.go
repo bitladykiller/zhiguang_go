@@ -435,6 +435,12 @@ type KnowPostDetailCacheConfig struct {
 	TTLLow       int `yaml:"ttl_low"`
 	TTLMedium    int `yaml:"ttl_medium"`
 	TTLHigh      int `yaml:"ttl_high"`
+	// 存在性过滤：第三方 RedisBloom（CF.*）+ 空值缓存叠加，前置拦扫号 ID。
+	// 算法在 Redis 模块；本服务仅配置容量/键名。配置键名保留 bloom_* 兼容。
+	BloomEnabled           *bool   `yaml:"bloom_enabled"`
+	BloomExpectedItems     uint64  `yaml:"bloom_expected_items"`
+	BloomFalsePositiveRate float64 `yaml:"bloom_false_positive_rate"`
+	BloomKey               string  `yaml:"bloom_key"`
 }
 
 // KnowPostFeedCacheConfig 配置知文 Feed 缓存。
@@ -497,6 +503,20 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.KnowPost.DetailCache.TTLHigh <= 0 {
 		c.KnowPost.DetailCache.TTLHigh = 300
+	}
+	if c.KnowPost.DetailCache.BloomEnabled == nil {
+		enabled := true
+		c.KnowPost.DetailCache.BloomEnabled = &enabled
+	}
+	if c.KnowPost.DetailCache.BloomExpectedItems == 0 {
+		c.KnowPost.DetailCache.BloomExpectedItems = 1_000_000
+	}
+	if c.KnowPost.DetailCache.BloomFalsePositiveRate <= 0 || c.KnowPost.DetailCache.BloomFalsePositiveRate >= 1 {
+		c.KnowPost.DetailCache.BloomFalsePositiveRate = 0.01
+	}
+	if c.KnowPost.DetailCache.BloomKey == "" {
+		// 默认 cf: 前缀，标明第三方 RedisBloom CF 键（非历史进程内过滤器键）。
+		c.KnowPost.DetailCache.BloomKey = "cf:knowpost:ids"
 	}
 
 	// Feed defaults

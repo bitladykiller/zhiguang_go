@@ -42,6 +42,9 @@ type KnowPostService struct {
 	redis     *redis.Client
 	l1Cache   *PrefixCache
 	hotKey    *cache.HotKeyDetector
+	// bloom：第三方 RedisBloom（CF.*）客户端薄封装 + 空值缓存叠加；nil 表示关闭。
+	// 过滤器算法由 Redis 模块提供，本服务只做 ADD/DEL/EXISTS 与 fail-open。
+	bloom *cache.RedisBloom
 	ossCfg    *config.OssConfig
 	counter   CounterClient
 	feedCache FeedCacheInvalidator
@@ -85,7 +88,7 @@ func NewKnowPostService(
 	if logger == nil {
 		logger = zap.L()
 	}
-	return &KnowPostService{
+	svc := &KnowPostService{
 		db:        db,
 		repo:      NewKnowPostRepository(db),
 		idGen:     idGen,
@@ -99,4 +102,56 @@ func NewKnowPostService(
 		auditLog:  auditLog,
 		cfg:       cfg,
 	}
+	svc.bloom = newDetailBloom(redisClient, cfg, logger)
+	return svc
+}
+
+// newDetailBloom 按配置装配第三方 RedisBloom CF 客户端；关闭时返回 nil（不创建适配层）。
+func newDetailBloom(redisClient *redis.Client, cfg *config.KnowPostConfig, logger *zap.Logger) *cache.RedisBloom {
+	if redisClient == nil || cfg == nil {
+		return nil
+	}
+	dc := cfg.DetailCache
+	enabled := true
+	if dc.BloomEnabled != nil {
+		enabled = *dc.BloomEnabled
+	}
+	return cache.NewRedisBloom(redisClient, cache.BloomConfig{
+		Enabled:           enabled,
+		ExpectedItems:     dc.BloomExpectedItems,
+		FalsePositiveRate: dc.BloomFalsePositiveRate,
+		Key:               dc.BloomKey,
+	}, logger)
+}
+
+// WarmDetailBloom 从数据库游标扫描未删除知文 ID，批量写入 CF 过滤器。
+//
+// 启动时异步调用一次即可；写路径 CreateDraft 与读路径回源成功也会增量 Add；
+// 软删路径 Delete 会 CF.DEL。键不存在时 MightContain fail-open。
+func (s *KnowPostService) WarmDetailBloom(ctx context.Context) error {
+	if s == nil || s.bloom == nil || s.repo == nil {
+		return nil
+	}
+	const batch = 1000
+	var lastID uint64
+	var total int
+	for {
+		ids, err := s.repo.ListIDsForBloom(ctx, lastID, batch)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			break
+		}
+		for _, id := range ids {
+			s.bloom.AddUint64(ctx, id)
+			lastID = id
+			total++
+		}
+		if len(ids) < batch {
+			break
+		}
+	}
+	s.logger.Info("detail bloom warmed", zap.Int("count", total))
+	return nil
 }

@@ -2,6 +2,8 @@ package knowpost
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/coocood/freecache"
 	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
+	"github.com/zhiguang/app/internal/cache"
 	"go.uber.org/zap"
 )
 
@@ -74,6 +77,9 @@ func (r *mockRepo) ListMyPublished(_ context.Context, _ uint64, _, _ int) ([]Kno
 	return nil, nil
 }
 func (r *mockRepo) FindByIDs(_ context.Context, _ []uint64) ([]KnowPostFeedRow, error) {
+	return nil, nil
+}
+func (r *mockRepo) ListIDsForBloom(_ context.Context, _ uint64, _ int) ([]uint64, error) {
 	return nil, nil
 }
 func (r *mockRepo) WithDB(_ sqlx.ExtContext) Repo { return r }
@@ -424,6 +430,77 @@ func TestDetailLayoutVer(t *testing.T) {
 	}
 }
 
+// TestGetDetail_BloomRejectsUnknownID：过滤器已预热且不含该 ID 时直接 404，不回源。
+// 依赖 RedisBloom CF.*（REDIS_BLOOM_ADDR，默认 127.0.0.1:6379）。
+func TestGetDetail_BloomRejectsUnknownID(t *testing.T) {
+	srv := miniredis.RunT(t)
+	svc := newTestDetailService(t, srv)
+	svc.bloom = mustBloom(t)
+	svc.bloom.AddUint64(context.Background(), 100)
+	svc.repo = nil
+
+	_, err := svc.GetDetail(context.Background(), 999888777, nil)
+	if err == nil {
+		t.Fatal("expected not found from bloom")
+	}
+}
+
+// TestGetDetail_BloomAllowsExistingAfterAdd
+func TestGetDetail_BloomAllowsExistingAfterAdd(t *testing.T) {
+	srv := miniredis.RunT(t)
+	svc := newTestDetailService(t, srv)
+	svc.bloom = mustBloom(t)
+	svc.bloom.AddUint64(context.Background(), 1)
+
+	now := time.Now()
+	svc.repo = &mockRepo{detail: &KnowPostDetailRow{
+		ID: 1, Title: strPtr("ok"), CreatorID: 1, AuthorNickname: "a",
+		Visible: KnowPostVisibilityPublic, Type: "article",
+		Status: KnowPostStatusPublished, PublishTime: &now,
+	}}
+	resp, err := svc.GetDetail(context.Background(), 1, nil)
+	if err != nil {
+		t.Fatalf("GetDetail: %v", err)
+	}
+	if resp.Title == nil || *resp.Title != "ok" {
+		t.Fatalf("title=%v", resp.Title)
+	}
+}
+
 func TestQueryDetailFromDB_NilRepo(t *testing.T) {
 	t.Skip("nil-repo guard is in getDetailUnderLock, not queryDetailFromDB")
+}
+
+// mustBloom 连接带 RedisBloom 的 Redis；不可用则 Skip。
+func mustBloom(t *testing.T) *cache.RedisBloom {
+	t.Helper()
+	addr := os.Getenv("REDIS_BLOOM_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:6379"
+	}
+	rdb := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { _ = rdb.Close() })
+	ctx := context.Background()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Skipf("redis not reachable at %s: %v", addr, err)
+	}
+	probe := "cf:probe:knowpost:" + t.Name()
+	if err := rdb.Do(ctx, "CF.RESERVE", probe, 100).Err(); err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "unknown command") {
+			t.Skipf("RedisBloom CF.* unavailable at %s: %v", addr, err)
+		}
+		// item exists 可接受
+	}
+	_ = rdb.Del(ctx, probe).Err()
+
+	key := "cf:test:detail:" + t.Name()
+	b := cache.NewRedisBloom(rdb, cache.BloomConfig{
+		Enabled: true, ExpectedItems: 1000, FalsePositiveRate: 0.01, Key: key,
+	}, zap.NewNop())
+	if b == nil {
+		t.Fatal("bloom nil")
+	}
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), key).Err() })
+	return b
 }
