@@ -11,24 +11,7 @@
 5. 查看详情
 6. 读取公共 Feed 和我的已发布列表
 
-14. 如果说 `relation`、`counter`、`search` 体现的是工程深度，那么 `knowpost` 体现的是**业务主线 + 缓存设计 + 异步解耦能力**。
-
----
-
-### 🎓 教学导学板块
-
-> **🎯 学习目标**
-> 1. 理解高并发内容平台中**“写路径强一致”**与**“读路径极致性能”**的工程解耦方案。
-> 2. 掌握缓存“三山”（穿透、击穿、雪崩）的**四道防线递进式防御体系**与设计推导。
-> 3. 掌握基于 `knowpost:ver:{id}` 版本号自然失效机制解决多 API 实例 L1 freecache 本地缓存脏数据的问题。
-> 4. 掌握公共 Feed 中“页 ID 列表”与“单条 item 碎片缓存”拆分设计的哲学。
-> 
-> **📚 前置概念预习**
-> - **Cuckoo Filter (布谷鸟过滤器)**：相比经典 Bloom Filter，支持 $O(1)$ 的元素删除操作 (`CF.DEL`)，空间利用率更高。
-> - **NULL 哨兵缓存**：当数据库确认无此数据时，写入一个短 TTL 的 `"NULL"` 字符串，吸收二次穿透。
-> - **看门狗锁 (Watchdog Lock)**：使用 Redis `SET NX PX` 争抢锁，后台协程每 `TTL/3` 时间自动续期，防止长查询导致锁提前释放。
-
----
+如果说 `relation`、`counter`、`search` 体现的是工程深度，那么 `knowpost` 体现的是**业务主线 + 缓存设计 + 异步解耦能力**。
 
 ## 2. 一句话介绍
 
@@ -40,7 +23,7 @@
 
 ### 3.1.1 创建草稿
 
-基础流程是：
+流程最简单：
 
 1. 生成雪花 ID
 2. 初始化默认状态：
@@ -48,15 +31,6 @@
    - `image_text`
    - `public`
 3. 写入 MySQL
-
-当客户端带 `X-Idempotency-Key` 时，实际流程还会多一层 Redis 幂等认领：
-
-1. `SET NX idem:draft:{creatorID}:{key} pending:{token}`；
-2. 只有认领成功的请求执行 `InsertDraft`；
-3. 插入成功把 pending 值替换成正式 post ID，TTL 为 5 分钟；
-4. 并发重试看到正式 ID 直接返回同一 ID；看到 pending 最多等待 3 秒；插入失败只用 compare-and-delete 清理**自己的** pending 标记。
-
-这样避免了弱网重试或双击导致同一用户生成两篇草稿。草稿写入成功后还会尝试 `CF.ADD`，避免已预热的存在性过滤器把作者紧接着的详情读取误判为“确定不存在”。草稿创建不写 outbox，因为它不需要进入公共 Feed 或搜索投影。
 
 ### 3.1.2 确认正文上传
 
@@ -82,11 +56,10 @@
 
 这条链路的关键点是：
 
-1. 在同一个事务里更新知文主数据
-2. 在同一个事务里写 outbox
-3. 提交成功后再失效详情和 feed 缓存
-
-当前实现是**提交后单次 best-effort 失效**，不是经典“双删”：`UpdateMetadata`、发布、置顶、可见性、删除均先通过 `runKnowPostTx()` 完成主表与 outbox 的原子提交，随后 `INCR` 详情/Feed 版本并删除 item 碎片。缓存失效失败只记录日志，不改变已提交的业务结果。
+1. 先做缓存失效
+2. 在同一个事务里更新知文主数据
+3. 在同一个事务里写 outbox
+4. 提交成功后再失效详情和 feed 缓存
 
 ### 3.1.4 发布 / 删除 / 置顶 / 改可见性
 
@@ -96,93 +69,49 @@
 2. 执行业务变更
 3. 写 outbox
 4. commit
-5. 提交成功后失效详情和 feed 缓存
+5. 失效详情和 feed 缓存
 
 所以你可以把这个模块的写路径概括为：
 
 **主数据变更和异步事件投递通过事务 outbox 绑定在一起，缓存只做 best-effort 失效，不参与真值定义。**
 
-```mermaid
-flowchart TD
-    A[写操作: 发布/删/置顶/可见性/元数据] --> B[开事务]
-    B --> C[更新 know_posts 主表]
-    C --> D[同事务写 outbox]
-    D --> E{commit?}
-    E -->|失败| X[回滚, 无事件且不做缓存失效]
-    E -->|成功| F[best-effort 失效详情/Feed 版本]
-    F --> G[软删时 CF.DEL]
-    F --> H[Canal→Kafka→搜索/扩散等]
+## 3.2 详情读路径流程
+
+详情页是这个模块最有技术含量的部分之一。
+
+读链路是：
+
+0. **Redis 布隆过滤器前置**（默认开启，与空值缓存叠加）
+1. 再查本地 L1 `freecache`
+2. 再查 Redis L2（含 `NULL` 哨兵）
+3. 再在分布式锁保护下回源 MySQL
+4. 再补充：
+   - like/fav count
+   - 当前用户是否已点赞/已收藏
+
+```text
+请求 → CF.EXISTS（一定不存在？）→ 404
+         ↓ 可能存在
+       L1 → L2(NULL?) → 读穿锁 → DB
+         ↓ 不存在
+       写 NULL（兜底误判 / 删除失败 / 预热窗口 / 模块缺失）
 ```
 
-创建草稿 / 确认正文上传是更轻的写路径：草稿主要是雪花 ID + MySQL 插入 + `CF.ADD`；确认正文是 OSS 元数据回写 + 详情缓存失效，不必然写 outbox。
+这里有几个关键细节：
 
-## 3.2 详情读路径流程（教学深度拆解）
+### 3.2.0 RedisBloom Cuckoo（CF.*）+ 空值缓存（叠加，默认开启）
 
-知文详情页是整个系统中吞吐量最高、面对网络攻击与高并发压力最大的入口之一。为了同时解决“缓存穿透（查不存在的数据）”、“缓存击穿（热点 Key 突然过期）”和“多实例本地缓存脏数据”三大工程难题，本项目设计了**四道递进式防护体系**。
+实现：`internal/cache/bloom.go` 的 `RedisBloom`（类型名兼容；底层为 **RedisBloom 模块** `CF.*`）。
 
-### 3.2.0 四道防线全景解析
-
-> **💡 现实工程场景：**
-> 如果某个恶意黑客使用自动化脚本，以每秒 5000 次的频率轮询随机生成的废 ID（如 `99999999`），如果没有前置过滤器和空值哨兵，这些请求会全部打穿缓存直奔 MySQL，瞬间导致数据库 CPU 满载、连接池枯竭，引发整站崩溃。
-
-```mermaid
-flowchart TD
-    A[详情读请求] --> B[防线 1: RedisBloom CF.* 存在性过滤]
-    B -->|MightContain=false| Z1[100% 确定不存在 -> 直接 404]
-    B -->|MightContain=true / fail-open| C[防线 2: L1 FreeCache 本地内存缓存]
-    C -->|命中 50ns| U[补充用户态 like/fav -> 返回]
-    C -->|miss| D[防线 3: L2 Redis 共享缓存]
-    D -->|命中 NULL 哨兵| Z2[确认不存在 -> 直接 404]
-    D -->|命中详情 json| C2[回填 L1] --> U
-    D -->|miss| E[防线 4: L3 DB + 看门狗分布式锁回源]
-    E -->|未抢到锁| F[休眠 10ms -> 重查 L2] --> D
-    E -->|抢到锁| G[double check L2 -> 回源 MySQL]
-    G -->|DB 存在| H[回填 L1/L2 + CF.ADD] --> U
-    G -->|DB 不存在| I[写 NULL 哨兵短 TTL] --> Z2
-```
-
-#### Step-by-Step 四道防线工作机制：
-
-1. **防线 1：第三方 RedisBloom Cuckoo Filter (`CF.*`) 前置**
-   - **原理**：在请求接触自由内存与 Redis 缓存之前，先通过 RedisBloom 的布隆/布谷鸟过滤器检查 ID 是否存在。
-   - **教学结论**：如果 `CF.EXISTS` 返回 `false`（即 `MightContain=false`），在数学上可以 **100% 保证该知文从未存在过**，系统直接返回 `404`，连本地内存与 Redis L2 都不必读取。
-   - **优点**：能够以几 KB 的极小内存消耗，把 99% 以上的盲目扫号攻击隔绝在最外层。
-
-2. **防线 2：L1 FreeCache 进程内内存缓存**
-   - **原理**：基于 Go 进程内内存（FreeCache）实现，响应时间仅需大约 50 纳秒（ns）。
-   - **教学结论**：热点文章在被频繁访问时，99.9% 的流量在单个 API 节点的内存中就被直接消化，极大地减轻了 Redis 的网络与单线程命令处理压力。
-
-3. **防线 3：L2 Redis 共享缓存 + NULL 空值哨兵**
-   - **原理**：跨 API 实例共享的二级缓存。如果回源 MySQL 后发现资源真的不存在，绝不静默丢弃，而是在 Redis 中写入一个特殊的 `"NULL"` 哨兵字符串，并赋予 30s~60s 的随机短 TTL。
-   - **教学结论**：NULL 哨兵专门吸收 Cuckoo Filter 的假阳性（False Positive）、删除残留或过滤器尚未完成预热时的真实 miss 请求，是防止穿透的第二道保险。
-
-4. **防线 4：L3 DB 回源 + Redis看门狗（Watchdog）分布式锁**
-   - **原理**：当 L1/L2 均未命中时，系统不会允许所有并发协程同时冲向 MySQL（即缓存击穿），而是通过 Redis `SET NX PX` 争抢独占回源锁。
-   - **教学结论**：抢到锁的协程开启本地看门狗（每 `TTL/3` 时间自动续期），防止数据库长查询导致锁超时释放；未抢到锁的协程休眠等待后重新读取 Redis L2，直接复用前者的回填结果。
-
----
-
-### 3.2.0.1 第三方 RedisBloom（Cuckoo CF.*）适配层
-
-**定位与职责划分：**
-
-| 层次 | 谁实现 | 职责说明 |
-|------|--------|----------|
-| 过滤算法 / 数据结构 | **第三方** Redis 模块 RedisBloom | Cuckoo Filter，命令 `CF.*`，随 `redis-stack-server` 镜像交付 |
-| 业务适配层 | 本仓库 `internal/cache/bloom.go` | 薄客户端：负责参数映射、ADD/DEL/EXISTS 命令封装与 fail-open 降级；**不自研**哈希/踢出/扩容算法 |
-| 读路径编排 | `knowpost.GetDetail` | 负责 CF 前置校验 + L1/L2/NULL/DB 串联 |
-
-配置键仍叫 `bloom_*`、类型名仍叫 `RedisBloom`，仅为历史兼容；叙述应说「第三方 RedisBloom，业务只写适配层」。
-
-| 能力 | 第三方命令 |
-|------|------------|
+| 能力 | 命令 |
+|------|------|
 | 预留容量 | `CF.RESERVE`（capacity / BUCKETSIZE / MAXITERATIONS / EXPANSION） |
 | 插入 | `CF.ADD` |
 | 删除 | `CF.DEL` |
 | 查询 | `CF.EXISTS` |
-| 运维 | `CF.INFO`（适配层 `Info`） |
+| 运维 | `CF.INFO`（代码侧 `Info`）；模块另有 INSERT/COUNT/SCANDUMP 等可扩展 |
 
-**依赖**：Docker Redis 使用 `redis/redis-stack-server`（内置 RedisBloom）。标准 `redis:alpine` **无** `CF.*`，适配层 fail-open 到仅 NULL 路径。
+**依赖**：Docker Redis 使用 `redis/redis-stack-server`（内置 RedisBloom）。标准 `redis:alpine` **无** `CF.*`，会 fail-open 到仅 NULL 路径。
 
 配置（`knowpost.detail_cache`，键名保留 `bloom_*`）：
 
@@ -207,22 +136,6 @@ flowchart TD
 - CF 擅长拦「从未出现过的扫号 ID」，且**软删后可 `CF.DEL`**。
 - NULL 擅长兜「查过确认不存在 / 过滤器误判 / 模块不可用 / 预热未完成」。
 - 两者叠加后：穿透成本更低，又不牺牲正确性。
-
-```mermaid
-flowchart TD
-    subgraph 写维护
-      W1[CreateDraft / 回源成功] --> W2[CF.ADD]
-      W3[软删成功] --> W4[CF.DEL]
-      W5[启动 WarmDetailBloom] --> W6[游标 ListIDsForBloom + ADD]
-    end
-    subgraph 读前置
-      R1[CF.EXISTS] -->|false| R2[404]
-      R1 -->|true/fail-open| R3[进入 L1/L2/DB]
-    end
-    subgraph 故障
-      F1[键不存在/模块缺失] --> F2[fail-open 仅靠 NULL]
-    end
-```
 
 ### 3.2.1 版本化缓存键
 
@@ -261,24 +174,6 @@ L1/L2 都 miss 后，不是所有请求一起打 DB，而是：
 
 这个流程用来抗缓存击穿。
 
-```mermaid
-sequenceDiagram
-    participant R1 as 请求1
-    participant R2 as 请求2
-    participant Lock as Redis 锁
-    participant Cache as Redis L2
-    participant DB as MySQL
-
-    R1->>Lock: TryLock
-    R2->>Lock: TryLock 失败
-    R2->>R2: sleep 后重查 L2
-    R1->>Cache: double check
-    R1->>DB: 回源
-    R1->>Cache: 回填 / 写 NULL
-    R1->>Lock: Unlock
-    R2->>Cache: 命中回填结果
-```
-
 ### 3.2.4 用户态数据不进共享缓存
 
 详情里的这些数据不会直接进详情缓存：
@@ -305,21 +200,6 @@ sequenceDiagram
 - 条目碎片缓存能跨页复用单条内容
 - 所以公共 Feed 会把“页 ID 列表”和“单条 item 详情”拆开缓存
 
-```mermaid
-flowchart TD
-    A[公共 Feed 请求 page/size] --> B[读 L1 整页]
-    B -->|命中| Z[返回]
-    B -->|miss| C[读 Redis 页 ID 列表碎片]
-    C -->|有 ID 列表| D[批量取 item 碎片]
-    D -->|碎片齐全| E[组装页 + 回填 L1]
-    D -->|缺碎片| F[补缺: 锁 + DB/详情]
-    C -->|无列表| G[锁 + 回源 DB 查 ID 列表]
-    G --> H[写 ID 列表碎片 + item 碎片]
-    F --> E
-    H --> E
-    E --> Z
-```
-
 ### 3.3.2 我的已发布列表
 
 “我的 Feed”没有走碎片缓存，而是直接缓存整页。
@@ -332,17 +212,6 @@ flowchart TD
 
 这是一个非常典型的“按访问模式选缓存模型”的例子。
 
-不过接口命名和 SQL 语义有一处需要按源码说明：`GetMyPublished` 最终查询条件是 `creator_id = ? AND status != deleted`，因此当前会返回草稿和已发布内容，不是严格意义的“我的已发布列表”。由于该接口要求登录、且只允许读取当前用户自己的数据，这不会泄露草稿，但前端产品语义与方法名不一致；若产品确实只要已发布内容，应将 SQL 条件收紧为 `status = published`，或拆出明确的草稿列表接口。
-
-```mermaid
-flowchart TD
-    A[我的已发布列表] --> B[带 author + version 的整页 key]
-    B -->|L1/Redis 命中| Z[返回]
-    B -->|miss| C[锁 + 回源 DB]
-    C --> D[整页回填]
-    D --> Z
-```
-
 ### 3.3.3 Feed 失效策略
 
 知文写入后不会去枚举删除所有分页 key，而是：
@@ -352,16 +221,6 @@ flowchart TD
 3. 递增当前作者 mine feed version
 
 这样新请求自然切换到新 key，不需要暴力清全量分页缓存。
-
-```mermaid
-flowchart TD
-    A[写后失效] --> B[删 item 碎片]
-    A --> C[公共 feed version++]
-    A --> D[作者 mine feed version++]
-    B --> E[新请求自然用新 key]
-    C --> E
-    D --> E
-```
 
 ## 4. 设计亮点
 
@@ -420,9 +279,9 @@ flowchart TD
 
 ## 5. 技术难点与边界问题
 
-### 5.1 为什么详情缓存用版本失效，而不是简单双删
+### 5.1 为什么详情缓存不用简单双删就结束
 
-当前代码在事务提交后执行一次版本失效，并没有在写前后都做删除。之所以仍需要版本号，是因为这是多实例服务，不是单机。
+因为这是多实例服务，不是单机。
 
 如果只是：
 
@@ -457,29 +316,11 @@ flowchart TD
 
 这是一种典型的“用空间和时间换简单性”的方案。
 
-### 5.4 共享详情缓存与可见性校验存在先后顺序风险
-
-`GetDetail` 只会在 DB 回源函数 `queryDetailFromDB()` 中校验“已发布且公开，或当前用户是作者”。但 L1 / L2 命中发生在这次 DB 权限校验之前，且详情缓存 key 只包含 post ID 和版本，不包含访问者身份。
-
-因此非公开内容若先被作者回源并写入共享缓存，后续匿名或其他用户请求可能直接命中缓存而绕过权限判断。这是当前实现的**安全缺口**，不能仅仅描述为“需注意权限边界”。
-
-推荐修复顺序如下：
-
-1. 对非 `published + public` 的内容不要写入共享详情缓存；或把可见性、作者 ID 放进一个可先读取的独立元数据缓存，并在 L1/L2 命中前完成授权；
-2. 更稳妥的做法是把私有详情改为 owner-scoped key，或直接只读 DB；
-3. 增加“匿名请求不读取私有内容缓存”的回归测试，防止后续缓存优化重新引入越权。
-
-### 5.5 公共 Feed 的个性化字段在 L1 命中时不会补齐
-
-公共 Feed 的 Redis 碎片路径会在组装后调用 `enrichItems()`，为登录用户批量补 `liked/faved`；但 `getPublicFeedL1()` 直接返回整页 JSON，没有再次做这一步。因此同一个登录用户在 L1 命中时可能得到空的 `liked/faved`，L2 或 DB 回源时却能得到正确用户态。
-
-这不是共享缓存串用户数据（共享页本身不带用户态），而是不同命中层的响应不一致。修复方式是在 L1 命中后也调用 `enrichItems()`，或者只缓存不带用户态的基础页并统一在返回前增强。
-
-### 5.6 当前实现的真实工程折中
+### 5.4 当前实现的真实工程折中
 
 这个模块整体设计是很强的，但也有一些明确的工程折中：
 
-1. 详情缓存是提交后版本失效方案，不是主动广播，也不是双删
+1. 详情缓存是版本号方案，不是主动广播失效
 2. 热点识别是近似统计，不是精确全局计数
 3. Feed 缓存不是无限预热，而是按需回源
 4. 最终一致性问题由 outbox 投影链路兜底，不追求所有链路强同步
@@ -620,13 +461,13 @@ flowchart TD
 - 你知道它能做
 - 但你知道为什么当前没选它
 
-### 9.2 如果面试官继续问：为什么不用双删，而使用版本号？
+### 9.2 如果面试官继续问：那为什么缓存双删还不够，还要版本号？
 
 你可以这样答：
 
-> 当前实现并没有把双删作为正确性前提，而是在主库和 outbox 提交成功后递增版本号。
-> 新请求按新版本构造 key，所以其他实例即使还保存旧 L1，也不会再访问到它；旧 key 等 TTL 自然淘汰。
-> 这牺牲一次版本号 Redis 读取，换来无需依赖 Pub/Sub 广播送达的多实例失效边界。缓存失效本身仍是 best-effort，不能替代主库真值。
+> 双删只能保证当前实例和当前 Redis key 尽量被删掉，但不能保证其他实例本地 L1 一定已经同步失效。  
+> 版本号的作用不是替代双删，而是解决“别的实例还留着旧 L1”这个多实例问题。  
+> 所以双删解决的是当前 key 失效，版本号解决的是跨实例旧 key 不再可达，这两层职责不同。
 
 ### 9.3 如果面试官继续问：为什么 Feed 不全部用整页缓存？
 
@@ -670,7 +511,7 @@ flowchart TD
 | `internal/knowpost/detail_service.go` | 详情读 | `GetDetail` / `getDetailUnderLock` |
 | `internal/knowpost/feed_service.go` | Feed 读与失效 | `GetPublicFeed` / `InvalidateAfterPostMutation` |
 | `internal/knowpost/cache.go` | 版本失效 Lua | `invalidateCache` |
-| `internal/cache/bloom.go` | 第三方 RedisBloom CF 客户端薄封装 | `RedisBloom` / `WarmDetailBloom` / `Delete` / `Info` |
+| `internal/cache/bloom.go` | RedisBloom CF.* | `RedisBloom` / `WarmDetailBloom` / `Delete` / `Info` |
 | `internal/bootstrap/init_knowpost.go` | 装配与异步预热 | `initKnowPost` |
 
 ## A2. 详情完整读路径（中文流程图）
@@ -769,16 +610,7 @@ flowchart TD
     F --> G
 ```
 
-**当前工程状态（源码接线）**：
-
-| 项 | 状态 |
-|----|------|
-| `FanoutService` / `FanoutConsumer` | 有实现；Kafka brokers 非空时 consumer 会启动 |
-| `FanoutPublisher` | **knowpost / bootstrap 未调用**，发布不会往 `fanout` topic 灌消息 |
-| Canal | 只写 `canal-outbox`，**不写** `fanout` |
-| `GetMineFeed` 空 timeline | 降级 **本人已发布**，不是完整关注流读扩散 |
-
-因此线上时间线通常为空，「我的 Feed」大量走 `GetMyPublished` 整页缓存/DB。面试必须区分「写扩散算法」与「生产闭环」。跨模块总图见 [`docs/跨模块流程图.md`](../跨模块流程图.md) §6。
+**当前工程状态**：写扩散生产端可能未完整接线，空时间线会大量走降级。面试必须诚实区分「设计」与「落地」。
 
 ## A6. 配置表（详情缓存 + Bloom）
 
@@ -797,13 +629,13 @@ flowchart TD
 
 1. L1 删 key 可能不带完整版本段（靠版本 miss 缓解）。
 2. RedisBloom `CF.DEL` 支持删除；软删写路径调用，NULL 仍作兜底；无模块时 fail-open。
-3. 私有内容若先被作者写入共享详情缓存，L1/L2 命中会绕过回源授权；这是待修复的越权缺口。
-4. `GetMyPublished` SQL 实际使用 `status != deleted`，会包含草稿；接口名与查询语义不一致。
+3. 私有内容若曾被作者读入共享缓存，L1/L2 命中路径需注意权限边界。
+4. GetMyPublished SQL 可能过宽（含 draft）——以源码为准。
 5. 写扩散未闭环时「我的 Feed」偏读库。
 
 ## A8. 60 秒口述稿
 
-> 知文写路径事务内绑 outbox，保证搜索等异步不丢。读路径是 Bloom 前置加空值缓存叠加，再加 L1/L2 和读穿锁回源；更新用版本号让旧缓存自然失联。公共 Feed 用 ID 列表加条目碎片；我的 Feed 代码上先读 timeline，但写扩散生产端未闭环时会降级本人已发布列表。用户点赞状态绝不进共享缓存。
+> 知文写路径事务内绑 outbox，保证搜索等异步不丢。读路径是 Bloom 前置加空值缓存叠加，再加 L1/L2 和读穿锁回源；更新用版本号让旧缓存自然失联。公共 Feed 用 ID 列表加条目碎片，我的 Feed 优先时间线写扩散并可读库降级。用户点赞状态绝不进共享缓存。
 
 
 ---
@@ -942,26 +774,3 @@ flowchart TD
 ## B9. 2 分钟展开回答
 
 > 知文模块我会按写路径和读路径分开讲。写路径里，草稿创建支持幂等键，正文上传走 OSS 直传，业务侧只保存 object key、etag、sha256 和 size；发布、删除、置顶、可见性这些会影响下游读模型的操作，都在事务内写 outbox；软删后 CF.DEL。读路径里，详情先过 CF.EXISTS，再查 freecache 和 Redis，未命中后用 Redis 分布式锁回源 MySQL，避免击穿；不存在数据写 NULL，避免穿透。公共 Feed 用 ID 列表和 item 碎片组合，避免整页缓存大范围失效。整个模块的核心不是 CRUD，而是内容真值、缓存、搜索投影和用户态数据之间的边界。
-
----
-
-## 📌 避坑指南与自测思考题
-
-### ⚠️ 生产避坑指南（新手最易踩的坑）
-
-1. **切忌将“用户态数据（like/fav 状态）”直接揉进共享详情缓存**：
-   - 错误做法：在 `knowpost:detail:{id}` 缓存 JSON 中直接带上 `is_liked: true`。
-   - 后果：用户 A 访问后生成缓存，用户 B 访问时直接命中用户 A 的点赞状态，造成严重数据串扰与安全事故！
-   - 正确做法：共享缓存只保存公共内容，用户态数据在 Handler 渲染前通过 `counter` 模块实时补充。
-
-2. **看门狗锁续约协程必须保证能自动退出**：
-   - 错误做法：启动 `go watchdog()` 续约后，主协程发生 `panic` 或未执行 `defer unlock()` 导致看门狗死循环续约。
-   - 后果：Redis 锁被永久占用，其它实例永远无法抢锁回源。
-   - 正确做法：必须传入带有 `cancelContext` 的通道或句柄，在回源结束时 `defer cancel()` 强制释放看门狗。
-
-### 🧐 巩固自测思考题
-
-- **思考题 1**：如果线上的 RedisBloom 模块（`redis-stack-server`）突然宕机或者客户端报 `unknown command CF.EXISTS`，系统会瘫痪吗？
-  - *提示*：不会，适配层实现了 `fail-open` 机制，错误时视作“可能存在”，自动退回 L1 -> L2 (NULL) -> L3 DB 防线。
-- **思考题 2**：公共 Feed 中如果某帖子被作者删除，为什么要递增 `feed version` 而不是直接清空全站的分页缓存 key？
-  - *提示*：帖子可能分布在成百上千个分页 key 中，精确清理复杂度是 $O(N)$ 且容易死锁；递增版本号让新请求自然切换新 key，旧页在 TTL 后自动被 Redis 淘汰。
