@@ -10,8 +10,9 @@ import (
 	"github.com/coocood/freecache"
 	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
-	"github.com/zhiguang/app/pkg/config"
 	"go.uber.org/zap"
+
+	"github.com/zhiguang/app/pkg/config"
 )
 
 // TOKEN_BUCKET_LUA 实现一个通用令牌桶限流器。
@@ -42,16 +43,39 @@ const bigVThreshold = 500
 
 // RelationService 实现带多级缓存的关注/取关能力。
 type RelationService struct {
-	db              *sqlx.DB
-	redis           *redis.Client
-	repo            Repo
-	l1              *freecache.Cache
-	idGen           IDGenerator
-	logger          *zap.Logger
-	bigVThreshold   int64
-	tokenBucketCfg  *config.RelationTokenBucketConfig
-	cfg             *config.RelationConfig
-	auditLog        AuditLogger
+	db             *sqlx.DB
+	redis          *redis.Client
+	repo           Repo
+	l1             *freecache.Cache
+	idGen          IDGenerator
+	logger         *zap.Logger
+	bigVThreshold  int64
+	tokenBucketCfg *config.RelationTokenBucketConfig
+	cfg            *config.RelationConfig
+	auditLog       AuditLogger
+	// fanoutHooks 让关注/取关能同步维护信息流收件箱，可为 nil（扩散未装配）。
+	fanoutHooks FanoutHooks
+}
+
+// FanoutHooks 是关系变更需要通知扩散模块的最小契约。
+//
+// WHY 关注/取关必须联动信息流：
+//
+//	写扩散把帖子**复制**进了粉丝收件箱，这两个动作因此都有后续影响：
+//	  - 关注：新关注者不在对方历史帖子的推送名单里，
+//	    在对方发下一条之前信息流里看不到任何该作者的内容，用户会认为「关注没生效」。
+//	  - 取关：已复制进收件箱的历史帖子不会自动消失，
+//	    用户取关后仍会持续看到对方内容——这是纯写扩散最容易被投诉的一环。
+//
+// 用窄接口而非直接依赖 *fanout.Service，避免 relation 与扩散实现耦合。
+type FanoutHooks interface {
+	OnFollow(ctx context.Context, followerID, authorID uint64) error
+	OnUnfollow(ctx context.Context, followerID, authorID uint64) error
+}
+
+// SetFanoutHooks 注入扩散钩子。装配后回注：扩散模块的构造依赖本服务，存在先后依赖。
+func (s *RelationService) SetFanoutHooks(h FanoutHooks) {
+	s.fanoutHooks = h
 }
 
 // AuditLogger 定义审计日志接口。
@@ -81,12 +105,12 @@ func NewRelationService(db *sqlx.DB, rdb *redis.Client, cacheSize int, idGen IDG
 	}
 
 	return &RelationService{
-		db:     db,
-		redis:  rdb,
-		repo:   NewRelationRepository(db),
-		l1:     freecache.NewCache(cacheSize),
-		idGen:  idGen,
-		logger: logger,
+		db:             db,
+		redis:          rdb,
+		repo:           NewRelationRepository(db),
+		l1:             freecache.NewCache(cacheSize),
+		idGen:          idGen,
+		logger:         logger,
 		tokenBucketCfg: tokenBucketCfg,
 		bigVThreshold:  bigVThresh,
 		cfg:            cfg,

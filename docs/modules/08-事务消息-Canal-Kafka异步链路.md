@@ -5,38 +5,95 @@
 这条链路是整个项目最核心的异步骨架之一。  
 它把这些模块串了起来：
 
-- knowpost -> search
-- relation -> relation cache projection / counter
+- knowpost → search（ES 投影）
+- relation → Redis ZSet 投影 + 用户 following/follower 计数（消费端 `HIncrBy`，**不经** `counter-events`）
 
-如果没有它，系统会退化成大量手工双写。
+**不在本链路内、容易混讲的点：**
+
+| 链路 | Topic / 机制 | 与 outbox 关系 |
+|------|--------------|----------------|
+| like/fav 计数 | `counter-events` | **独立**；Bitmap 真翻转后应用发 Kafka |
+| 写扩散 fanout | topic `fanout` | **独立**；当前 **Publisher 未注入**，Canal **不会**把 outbox 转到 fanout |
+| outbox 直连轮询 | `DirectPoll` / `PollConsumer` | 有代码；`canal.enabled=false` 时 **不会**自动启用 |
+
+如果没有 outbox 链路，系统会退化成大量手工双写。跨模块总图见 [`docs/跨模块流程图.md`](../跨模块流程图.md)。
+
+---
+
+### 🎓 教学导学板块
+
+> **🎯 学习目标**
+> 1. 理解分布式环境下**“双写一致性”**（DB 成功但 MQ 失败 / MQ 成功但 DB 回滚）的工程痛点与终极解法。
+> 2. 掌握 **Transactional Outbox (事务发件箱模式)** 的设计原理：利用数据库本地事务绑定业务数据与事件行。
+> 3. 掌握 **CDC (Change Data Capture)** 技术与 Canal 伪装成 MySQL Slave 节点解析 binlog 的底层流转机制。
+> 4. 理解消费端的**幂等控制 (Idempotency)**（ES 同 ID 覆盖写、Redis `SETNX` 窗口去重）与**坏消息隔离跳过 (Poison Message Handling)**。
+> 
+> **📚 前置概念预习**
+> - **CDC (变更数据捕获)**：通过读取数据库底层的 Redo/Binlog 日志直接捕获数据变更，对业务应用代码零侵入。
+> - **Envelope (消息信封)**：将不同业务实体的变更统一下发格式，包含 `aggregate_type`、`aggregate_id`、`type` 与 `payload`。
+
+---
 
 ## 2. 一句话介绍
 
-这个项目采用“事务 outbox + Canal 订阅 binlog + Kafka 分发 + 消费端重试 / 死信 / 业务幂等”的组合，把业务主库写入和异步派生链路解耦开来：业务事务只保证主数据和 outbox 同时提交，后续由 Canal 和 Kafka 把事件送到各消费方；搜索消费端通过同 ID 覆盖写保持幂等，关系消费端通过 Redis 去重键和 ZSet 幂等操作控制重复处理。计数模块的 `counter-events` 是另一条链路，额外实现了 partition 级水位线。
+这个项目采用“事务 outbox + Canal 订阅 binlog + Kafka 分发 + 消费端重试 / 死信 / 业务幂等”的组合，把业务主库写入和异步派生链路解耦开来：业务事务只保证主数据和 outbox 同时提交，后续由 Canal 把 outbox 变更桥到 `canal-outbox`；search / relation 两个 consumer group 各自投影。搜索用同 ID 覆盖写保持幂等；关系用 Redis 去重键 + ZSet 幂等写，并在消费端直接改用户 following/follower SDS。like/fav 的 `counter-events` 与写扩散 `fanout` 都是**旁路**，不要讲成同一条 canal-outbox 流水线。
 
-## 3. 核心流程
+## 3. 核心流程（教学深挖：双写一致性与 Outbox + Canal 机制）
 
-## 3.1 事务 outbox 写入
+> **💡 现实工程场景痛点：双写一致性灾难**
+> 在绝大多数初学者项目中，常见代码如下：
+> ```go
+> err := db.CreatePost(post) // Step 1: 写数据库
+> err = kafka.SendEvent(event) // Step 2: 发消息驱动搜索与关系
+> ```
+> 这种简单写法在生产环境下存在两个致命盲区：
+> 1. **盲区 1（DB 成功，MQ 失败）**：数据库记录已创建，但此时 Kafka 网络发生瞬间抖动抛出 Error。结果是主库有文章，但 ES 索引未创建，用户搜不到刚发布的内容。
+> 2. **盲区 2（MQ 成功，DB 回滚）**：消息已经成功打入 Kafka，但在随后的 `tx.Commit()` 阶段因为数据库锁超时导致事务被强制回滚。结果是搜索引擎搜出了文章，点击却报 `404 Not Found`。
+> 
+> **Outbox 模式的核心解法**：不直接在应用层向 MQ 发消息，而是把消息作为一条记录写进 MySQL 内部的 `outbox`（发件箱）表，**利用数据库自身的本地事务 ACID 特性**，保证业务数据与 Outbox 事件绝对原子的同进退！
 
-业务模块在主事务内做两件事：
+```mermaid
+flowchart TD
+    subgraph 阶段1_本地事务绑定["阶段 1: 本地事务绑定 (强一致)"]
+      A[业务写请求] --> B[BEGIN 数据库事务]
+      B --> C[写 know_posts / user_followings 主表]
+      C --> D[同事务写 outbox 表]
+      D --> E{tx.Commit?}
+      E -->|失败| F[全部回滚: 无主数据, 无Outbox行]
+      E -->|成功| G[主数据与Outbox行同时落盘 -> 产生 Binlog]
+    end
 
-1. 写主表
-2. 写 outbox 表
+    subgraph 阶段2_CDC变更捕获["阶段 2: CDC 变更捕获与桥接 (Canal)"]
+      G --> H[Canal 伪装成 Slave 监听 Binlog]
+      H --> I[过滤出 outbox 表的 INSERT/UPDATE 行变更]
+      I --> J[封装为标准 JSON Envelope 包]
+      J --> K[发送到 Kafka canal-outbox 主题]
+    end
 
-只有两者一起提交成功，事务才真正完成。
+    subgraph 阶段3_下游消费投影["阶段 3: 下游消费与最终一致 (Consumers)"]
+      K --> L1[search.OutboxConsumer -> 重查 DB -> 幂等覆盖写 ES]
+      K --> L2[relation.OutboxConsumer -> SETNX 去重 -> 幂等写 ZSet]
+    end
+```
 
-## 3.2 Canal 监听 binlog
+### 3.1 事务 outbox 写入 Step-by-Step
 
-Canal 做的是：
+业务模块在 `runKnowPostTx()` 或 `runRelationTx()` 内做两件事：
 
-1. 监听 MySQL outbox 表 binlog
-2. 解析 INSERT / UPDATE row event
-3. 提取：
-   - aggregate_type
-   - aggregate_id
-   - type
-   - payload
-4. 包装成统一 JSON Envelope
+1. **写业务主表**（如 `know_posts` 或 `user_followings` / `user_followers`）；
+2. **同事务写 `outbox` 表**（写入 JSON 格式的 `payload`、`aggregate_type` 与 `type`）。
+
+只有当两者在同一事务中成功 Commit 时，事务才算完成；若发生任何错误，整个事务完全回滚，`outbox` 绝不会留存垃圾记录。
+
+### 3.2 Canal 监听 Binlog 原理
+
+本架构引入了 **Canal（Change Data Capture, 变更数据捕获）** 桥接组件：
+
+1. **Slave 协议模拟**：Canal 伪装成 MySQL 数据库的一个 Read-Only Slave 节点，挂载到 MySQL Master 上实时接收 binlog 二进制日志。
+2. **行变更解析**：Canal 只关心 `outbox` 表的 `INSERT` 或 `UPDATE` 事件，将二进制日志还原为带有旧值与新值的 Row Event。
+3. **Envelope 统一封装**：提取 `aggregate_type`（如 post、relation）、`aggregate_id` 与 `payload`，包装成统一格式的 JSON Envelope。
+
+**教学结论**：通过 Canal，应用层彻底免去了“读出 outbox 记录 -> 发送到 Kafka -> 更新 outbox 状态为已发送”的繁重轮询任务，所有的消息捕获都是基于 MySQL 底层成熟的日志流，高效且对应用层零侵入！
 
 ## 3.3 Kafka 分发
 
@@ -47,6 +104,13 @@ Canal Bridge 会把消息写到 `canal-outbox` topic。
 - 同一 follow 关系的事件进同一 partition
 
 这样 consumer 侧才有“同分区有序”这个前提。
+
+```mermaid
+flowchart TD
+    A[Canal Bridge] --> B[按聚合根构造 partition key]
+    B --> C[写 Kafka canal-outbox]
+    C --> D[同 knowpost / 同关系 有序]
+```
 
 ## 3.4 Consumer 处理与幂等边界
 
@@ -64,6 +128,19 @@ Canal Bridge 会把消息写到 `canal-outbox` topic。
 2. relation consumer：用 Redis `SETNX dedup:rel:*` 做短窗口去重，并用 ZADD/ZREM 这类幂等操作更新投影。
 3. counter consumer：不走 outbox 通用 consumer，而是在 `counter-events` 链路里使用 partition 级 applied offset 水位。
 
+```mermaid
+flowchart TD
+    A[Kafka 消息] --> B[通用 outbox consumer]
+    B --> C[最多重试 3 次]
+    C --> D{成功?}
+    D -->|是| E[commit]
+    D -->|否| F[记坏消息并 commit 跳过]
+    B --> G[业务 RowHandler]
+    G --> H1[search: 同 ID upsert 覆盖]
+    G --> H2[relation: SETNX 去重 + ZSet 幂等]
+    I[counter-events 独立链路] --> J[partition watermark]
+```
+
 ## 3.5 坏消息处理
 
 对于明确无法解析或重试耗尽的消息，consumer 不会一直卡住，而是：
@@ -73,6 +150,17 @@ Canal Bridge 会把消息写到 `canal-outbox` topic。
 3. commit 掉这条消息
 
 这能防止单条坏数据卡死整条 partition。
+
+```mermaid
+flowchart TD
+    A[消费消息] --> B{可解析?}
+    B -->|否| C[告警 + 失败记录]
+    B -->|是| D[业务处理]
+    D --> E{重试耗尽?}
+    E -->|否| F[重试]
+    E -->|是| C
+    C --> G[commit 跳过, 不阻塞分区]
+```
 
 ## 4. 设计亮点
 
@@ -364,9 +452,11 @@ sequenceDiagram
 |----------|--------|--------------|------|
 | Search | 写 ES 文档 | 同一个 post id 重复 index 覆盖 | 如果旧事件晚于新事件，仍需版本或回查主库缓解 |
 | Relation | 更新 Redis ZSet 和用户计数 | dedupe key + ZADD/ZREM | dedupe 先落标后失败可能吞重试 |
-| Counter | 累加 cnt Hash | partition applied offset + dirty repair | 只适用于 counter-events，不是 outbox 通用能力 |
+| Counter（旁路） | 累加实体 cnt SDS | partition applied offset + AggregationConsumer 内 dirty repairLoop | 只适用于 `counter-events`，不是 outbox 通用能力；**无独立 FailureWorker Runner** |
+| Relation 用户计数 | following/follower SDS | 消费端 `HIncrBy`（跟 ZSet 同一次 EventProcessor） | **不经** counter-events；半成功 + dedupe 先落标是已知边界 |
+| Fanout | timeline / authorbox ZSet | ZADD 天然幂等 + 长度截断 | 与搜索共享 `canal-outbox`，过滤 `KnowPostPublished` |
 
-面试时可以说：我不会把所有 consumer 说成一套幂等模型，而是按副作用语义分别处理。
+面试时可以说：我不会把所有 consumer 说成一套幂等模型，而是按副作用语义分别处理；更不会把 fanout、counter-events 和 canal-outbox 讲成一条 topic。
 
 ## B4. Canal Bridge 的 ACK / ROLLBACK 边界
 
@@ -388,7 +478,7 @@ flowchart TD
 | 结论 | 是否保证 | 说明 |
 |------|----------|------|
 | 主表和 outbox 同时提交 | 保证 | 同一个 MySQL 事务 |
-| outbox 一定被 Canal 捕获 | 依赖 Canal 和 binlog 配置 | 需要 canal.enabled 和 filter 正确 |
+| outbox 一定被 Canal 捕获 | 依赖 Canal 和 binlog 配置 | 需要 `canal.enabled=true` 且 filter 正确；关闭时投影停，**不会**自动 DirectPoll |
 | Kafka 不重复投递 | 不保证 | Kafka 是至少一次语义 |
 | Consumer 副作用只执行一次 | 不统一保证 | 需要业务幂等 |
 | ES 与 MySQL 强一致 | 不保证 | ES 是最终一致投影 |
@@ -423,4 +513,27 @@ flowchart TD
 
 ## B8. 2 分钟展开回答
 
-> 这条异步链路解决的是双写一致性。业务服务不直接同时写 MySQL 和 ES/Redis/Kafka，而是在同一个 MySQL 事务里写主表和 outbox。事务提交后，Canal 订阅 outbox 的 binlog，把事件桥接到 Kafka 的 `canal-outbox` topic。下游 search consumer 和 relation consumer 各自处理自己关心的事件。通用 outbox consumer 负责拉消息、解析、重试、失败记录和 commit 跳过，但它不替业务保证所有副作用只执行一次；所以搜索用同 ID 覆盖写，关系用 dedupe key 和 ZSet 幂等命令。计数链路是另一条 `counter-events`，因为 delta 累加不能重复，所以单独做了 partition 水位和 dirty repair。
+> 这条异步链路解决的是双写一致性。业务服务不直接同时写 MySQL 和 ES/Redis/Kafka，而是在同一个 MySQL 事务里写主表和 outbox。事务提交后，Canal 订阅 outbox 的 binlog，把事件桥接到 Kafka 的 `canal-outbox` topic。下游 search 与 relation 两个 consumer group 各自投影：搜索回查 MySQL 后写 ES；关系更新 ZSet，并对 following/follower 做 HIncrBy。通用 outbox consumer 负责拉消息、解析、重试、失败记录和 commit 跳过，但不替业务保证副作用只执行一次。like/fav 计数是另一条 `counter-events`（Bitmap + 水位 + AggregationConsumer 内 dirty repair）；信息流扩散与 search、relation 共享 `canal-outbox`，只是消费者组不同，各自独立推进位点。
+
+---
+
+## 📌 避坑指南与自测思考题
+
+### ⚠️ 生产避坑指南（新手最易踩的坑）
+
+1. **切忌直接使用 Outbox 消息中的 Payload 数据构建 ES 复杂索引**：
+   - 错误做法：收到 outbox 消息后，直接使用 payload 里反序列化出的 JSON 字段推送到 ES。
+   - 后果：若由于网络延迟导致 Kafka 消息乱序（如先收到更新标题消息，后收到发布消息），直接使用 Payload 数据覆盖会导致 ES 索引出现脏数据。
+   - 正确做法：将 Outbox 消息仅看作一个“增量通知”，`Search.OutboxConsumer` 在收到通知后，根据 `post_id` 重新查 MySQL 数据库最新的真值主数据，再覆盖构建 ES 索引。
+
+2. **不能让单条坏消息（Poison Message）死锁整条 Kafka Partition**：
+   - 错误做法：发生 Payload 畸形解析失败时，Consumer 永远卡住重试不 Commit Offset。
+   - 后果：导致该 Partition 的所有后续正常消息全部积压受阻！
+   - 正确做法：重试 3 次耗尽后，记录失败告警表，主动 `Commit` 掉该 Offset，跳过坏消息。
+
+### 🧐 巩固自测思考题
+
+- **思考题 1**：如果线上的 Canal 桥接组件宕机维护了 2 个小时，期间 Outbox 表积累了 5 万条新记录，系统会丢消息吗？
+  - *提示*：不会。Outbox 表保存在 MySQL 磁盘上，Canal 恢复后会自动从上次中断的 Binlog Position 点位继续顺序读取，数据具备百分之百的可追溯性。
+- **思考题 2**：`canal.enabled=false` 时，为什么系统不会自动切换为定时轮询 Outbox 表（DirectPoll）？
+  - *提示*：架构遵循“显式开关”原则，避免在未配置扫描频率与分区竞争锁时隐式自启 Worker，降低运维非预期行锁隐患。

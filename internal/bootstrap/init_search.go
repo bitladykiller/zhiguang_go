@@ -43,10 +43,10 @@ func initSearch(
 	if hasElasticsearchConfig(cfg) {
 		var err error
 		searchSvc, err = search.NewSearchService(ctx, search.ESConfig{
-		URIs:      cfg.Elasticsearch.URIs,
-		IndexName: cfg.Elasticsearch.IndexName,
-		MaxRetries: cfg.Elasticsearch.MaxRetries,
-	}, counterSvc, logger)
+			URIs:       cfg.Elasticsearch.URIs,
+			IndexName:  cfg.Elasticsearch.IndexName,
+			MaxRetries: cfg.Elasticsearch.MaxRetries,
+		}, counterSvc, logger)
 		if err != nil {
 			logger.Warn("初始化搜索服务失败（ES 可能不可用）", zap.Error(err))
 			searchSvc = nil
@@ -74,6 +74,13 @@ func initSearch(
 		relationRowHandler,
 		logger,
 	)
+
+	// 死信注入：重试耗尽的消息落库而非只剩一行 Warn（补偿入口见 counter_failed_messages）。
+	deadLetters := outbox.NewDeadLetterRepository(db)
+	relationOutboxConsumer.SetFailedMessageRecorder(deadLetters)
+	if searchOutboxConsumer != nil {
+		searchOutboxConsumer.SetFailedMessageRecorder(deadLetters)
+	}
 
 	return searchHandler, searchOutboxConsumer, relationOutboxConsumer
 }

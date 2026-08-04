@@ -40,6 +40,7 @@ type Config struct {
 	Relation      RelationConfig      `yaml:"relation"`
 	Prometheus    PrometheusConfig    `yaml:"prometheus"`
 	KnowPost      KnowPostConfig      `yaml:"knowpost"`
+	Fanout        FanoutConfig        `yaml:"fanout"`
 	Bootstrap     BootstrapConfig     `yaml:"bootstrap"`
 }
 
@@ -64,11 +65,11 @@ const (
 
 // ServerConfig 控制 HTTP 服务监听配置。
 type ServerConfig struct {
-	Port                 int             `yaml:"port"`                 // default: 8080
-	Mode                 string          `yaml:"mode"`                 // "debug", "release", or "test"
-	RequestTimeoutMs     int             `yaml:"request_timeout_ms"`   // default: 30000
-	CorsAllowedOrigins   []string        `yaml:"cors_allowed_origins"` // CORS 允许的来源，空时默认 ["*"]
-	RateLimit            RateLimitConfig `yaml:"rate_limit"`
+	Port               int             `yaml:"port"`                 // default: 8080
+	Mode               string          `yaml:"mode"`                 // "debug", "release", or "test"
+	RequestTimeoutMs   int             `yaml:"request_timeout_ms"`   // default: 30000
+	CorsAllowedOrigins []string        `yaml:"cors_allowed_origins"` // CORS 允许的来源，空时默认 ["*"]
+	RateLimit          RateLimitConfig `yaml:"rate_limit"`
 }
 
 // HTTPRequestTimeout 返回全局 HTTP 请求超时；未配置或非法时使用默认值。
@@ -93,7 +94,7 @@ type DatabaseConfig struct {
 	ConnMaxIdleTime int    `yaml:"conn_max_idle_time"` // 空闲连接最大生命周期（秒）
 	DialTimeoutMs   int    `yaml:"dial_timeout_ms"`    // 连接超时（毫秒）
 	ReadTimeoutMs   int    `yaml:"read_timeout_ms"`    // 读超时（毫秒）
-	WriteTimeoutMs  int    `yaml:"write_timeout_ms"`    // 写超时（毫秒）
+	WriteTimeoutMs  int    `yaml:"write_timeout_ms"`   // 写超时（毫秒）
 }
 
 // DSN 根据配置字段拼装 MySQL 的数据源连接串。
@@ -158,7 +159,7 @@ type KafkaTopicsConfig struct {
 
 // ElasticsearchConfig 配置 Elasticsearch 集群连接信息。
 type ElasticsearchConfig struct {
-	Enabled    *bool    `yaml:"enabled"`     // 显式功能开关，nil 表示跟随配置完整性判断
+	Enabled    *bool    `yaml:"enabled"` // 显式功能开关，nil 表示跟随配置完整性判断
 	URIs       []string `yaml:"uris"`
 	IndexName  string   `yaml:"index_name"`  // primary search index
 	MaxRetries int      `yaml:"max_retries"` // 最大重试次数
@@ -184,13 +185,13 @@ type JwtConfig struct {
 
 // VerificationConfig 控制验证码相关行为。
 type VerificationConfig struct {
-	CodeLength        int            `yaml:"code_length"`
-	TTL               time.Duration  `yaml:"ttl"`
-	MaxAttempts       int            `yaml:"max_attempts"`
-	SendInterval      time.Duration  `yaml:"send_interval"`
-	DailyLimit        int            `yaml:"daily_limit"`
-	OperationTimeoutMs int           `yaml:"operation_timeout_ms"`
-	Lock              AuthLockConfig `yaml:"lock"`
+	CodeLength         int            `yaml:"code_length"`
+	TTL                time.Duration  `yaml:"ttl"`
+	MaxAttempts        int            `yaml:"max_attempts"`
+	SendInterval       time.Duration  `yaml:"send_interval"`
+	DailyLimit         int            `yaml:"daily_limit"`
+	OperationTimeoutMs int            `yaml:"operation_timeout_ms"`
+	Lock               AuthLockConfig `yaml:"lock"`
 }
 
 // PasswordConfig 约束密码强度策略。
@@ -214,7 +215,7 @@ type AuthLockConfig struct {
 
 // OssConfig 配置阿里云 OSS 对象存储。
 type OssConfig struct {
-	Enabled         *bool  `yaml:"enabled"`          // 显式功能开关，nil 表示跟随配置完整性判断
+	Enabled         *bool  `yaml:"enabled"` // 显式功能开关，nil 表示跟随配置完整性判断
 	Endpoint        string `yaml:"endpoint"`
 	AccessKeyID     string `yaml:"access_key_id"`
 	AccessKeySecret string `yaml:"access_key_secret"`
@@ -241,6 +242,13 @@ type CanalConfig struct {
 
 // CounterConfig 配置 SDS 计数器重建行为。
 type CounterConfig struct {
+	// LikersMaxChunk 是点赞者位图扫描的分片数上限。
+	//
+	// 用户 ID 自增，位图按 ChunkSize(65536) 分片存储，
+	// 因此可枚举的最大用户 ID 为 LikersMaxChunk × 65536。
+	// 0 表示使用默认值 128（约 838 万用户）。
+	// 用户总量接近该上限时必须调大，否则超出范围的用户不会出现在点赞者列表中。
+	LikersMaxChunk   int            `yaml:"likers_max_chunk"`
 	Consumer         ConsumerConfig `yaml:"consumer"`
 	Repair           RepairConfig   `yaml:"repair"`
 	Rebuild          RebuildConfig  `yaml:"rebuild"`
@@ -308,8 +316,8 @@ type L2CacheConfig struct {
 
 // CacheItemConfig 定义单个缓存实例的 TTL 和最大容量。
 type CacheItemConfig struct {
-	TTLSeconds        int `yaml:"ttl_seconds"`
-	MaxSize           int `yaml:"max_size"`
+	TTLSeconds         int `yaml:"ttl_seconds"`
+	MaxSize            int `yaml:"max_size"`
 	FreeCacheDefaultMB int `yaml:"free_cache_default_mb"`
 }
 
@@ -322,29 +330,29 @@ type CacheItemConfig struct {
 // Redis Hash 的 field 是 6 秒窗口编号，value 是窗口内访问次数。
 // 判断 hotkey 时，HGETALL 该哈希并累加最近 BucketCount 个窗口的值。
 type HotKeyConfig struct {
-	BucketSizeSeconds    int `yaml:"bucket_size_seconds"`     // 每个时间窗口的秒数（建议 6）
-	BucketCount          int `yaml:"bucket_count"`            // 窗口数量（建议 10，总窗口 = 6×10=60s）
-	FlushIntervalSeconds int `yaml:"flush_interval_seconds"`  // flush 到 Redis 的间隔（建议 6）
-	StatTTLSeconds       int `yaml:"stat_ttl_seconds"`        // Redis Hash 的 TTL（建议 120）
-	LevelLow             int `yaml:"level_low"`               // LOW 热度阈值
-	LevelMedium          int `yaml:"level_medium"`            // MEDIUM 热度阈值
-	LevelHigh            int `yaml:"level_high"`              // HIGH 热度阈值
-	ExtendLowSeconds     int `yaml:"extend_low_seconds"`      // LOW 等级 TTL 延长量（秒）
-	ExtendMediumSeconds  int `yaml:"extend_medium_seconds"`   // MEDIUM 等级 TTL 延长量（秒）
-	ExtendHighSeconds    int `yaml:"extend_high_seconds"`     // HIGH 等级 TTL 延长量（秒）
-	HotMarkTTLSeconds    int `yaml:"hot_mark_ttl_seconds"`    // hotkey:active 标记的 TTL（建议 60）
-	MaxLocalKeys         int `yaml:"max_local_keys"`          // 本地 map 最大键数限制，0 表示使用默认值 100000
+	BucketSizeSeconds    int `yaml:"bucket_size_seconds"`    // 每个时间窗口的秒数（建议 6）
+	BucketCount          int `yaml:"bucket_count"`           // 窗口数量（建议 10，总窗口 = 6×10=60s）
+	FlushIntervalSeconds int `yaml:"flush_interval_seconds"` // flush 到 Redis 的间隔（建议 6）
+	StatTTLSeconds       int `yaml:"stat_ttl_seconds"`       // Redis Hash 的 TTL（建议 120）
+	LevelLow             int `yaml:"level_low"`              // LOW 热度阈值
+	LevelMedium          int `yaml:"level_medium"`           // MEDIUM 热度阈值
+	LevelHigh            int `yaml:"level_high"`             // HIGH 热度阈值
+	ExtendLowSeconds     int `yaml:"extend_low_seconds"`     // LOW 等级 TTL 延长量（秒）
+	ExtendMediumSeconds  int `yaml:"extend_medium_seconds"`  // MEDIUM 等级 TTL 延长量（秒）
+	ExtendHighSeconds    int `yaml:"extend_high_seconds"`    // HIGH 等级 TTL 延长量（秒）
+	HotMarkTTLSeconds    int `yaml:"hot_mark_ttl_seconds"`   // hotkey:active 标记的 TTL（建议 60）
+	MaxLocalKeys         int `yaml:"max_local_keys"`         // 本地 map 最大键数限制，0 表示使用默认值 100000
 }
 
 // LLMConfig 配置 AI 模型连接信息。
 type LLMConfig struct {
-	Enabled       *bool          `yaml:"enabled"`     // 显式功能开关，nil 表示跟随配置完整性判断
+	Enabled       *bool          `yaml:"enabled"` // 显式功能开关，nil 表示跟随配置完整性判断
 	DeepSeek      DeepSeekConfig `yaml:"deepseek"`
 	OpenAI        OpenAIConfig   `yaml:"openai"`
 	TimeoutMs     int            `yaml:"timeout_ms"`      // HTTP 客户端超时（毫秒），默认 30000
-	MaxContentLen int            `yaml:"max_content_len"`  // 内容截断长度，默认 2000
-	MaxTokens     int            `yaml:"max_tokens"`       // 生成最大 token 数，默认 100
-	SystemPrompt  string         `yaml:"system_prompt"`    // 系统提示词
+	MaxContentLen int            `yaml:"max_content_len"` // 内容截断长度，默认 2000
+	MaxTokens     int            `yaml:"max_tokens"`      // 生成最大 token 数，默认 100
+	SystemPrompt  string         `yaml:"system_prompt"`   // 系统提示词
 }
 
 // DeepSeekConfig 配置 DeepSeek 对话模型 API。
@@ -365,22 +373,22 @@ type OpenAIConfig struct {
 
 // RelationConfig 配置关系服务。
 type RelationConfig struct {
-	BigVThreshold int                              `yaml:"big_v_threshold"`
-	TokenBucket   RelationTokenBucketConfig        `yaml:"token_bucket"`
-	CacheTTL      int                              `yaml:"cache_ttl"`
-	ZSetWarmLimit int                              `yaml:"zset_warm_limit"`
-	CacheLock     RelationCacheLockConfig           `yaml:"cache_lock"`
-	InvalidateLock RelationInvalidateLockConfig    `yaml:"invalidate_lock"`
-	L1Cache       RelationL1CacheConfig            `yaml:"l1_cache"`
-	Fallback      RelationFallbackConfig           `yaml:"fallback"`
-	MaxOffset     int                              `yaml:"max_offset"`
+	BigVThreshold  int                          `yaml:"big_v_threshold"`
+	TokenBucket    RelationTokenBucketConfig    `yaml:"token_bucket"`
+	CacheTTL       int                          `yaml:"cache_ttl"`
+	ZSetWarmLimit  int                          `yaml:"zset_warm_limit"`
+	CacheLock      RelationCacheLockConfig      `yaml:"cache_lock"`
+	InvalidateLock RelationInvalidateLockConfig `yaml:"invalidate_lock"`
+	L1Cache        RelationL1CacheConfig        `yaml:"l1_cache"`
+	Fallback       RelationFallbackConfig       `yaml:"fallback"`
+	MaxOffset      int                          `yaml:"max_offset"`
 }
 
 // RelationTokenBucketConfig 配置令牌桶限流。
 type RelationTokenBucketConfig struct {
-	Capacity   int `yaml:"capacity"`
-	Rate       int `yaml:"rate"`
-	PExpireMs  int `yaml:"pexpire_ms"`
+	Capacity  int `yaml:"capacity"`
+	Rate      int `yaml:"rate"`
+	PExpireMs int `yaml:"pexpire_ms"`
 }
 
 // RelationCacheLockConfig 配置关系列表缓存锁参数。
@@ -428,15 +436,24 @@ type KnowPostConfig struct {
 // KnowPostDetailCacheConfig 配置知文详情缓存。
 type KnowPostDetailCacheConfig struct {
 	L1TTLSeconds int `yaml:"l1_ttl_seconds"`
-	NullTTLBase  int `yaml:"null_ttl_base"`
-	NullJitter   int `yaml:"null_jitter"`
-	L2TTLBase    int `yaml:"l2_ttl_base"`
-	L2Jitter     int `yaml:"l2_jitter"`
-	TTLLow       int `yaml:"ttl_low"`
-	TTLMedium    int `yaml:"ttl_medium"`
-	TTLHigh      int `yaml:"ttl_high"`
-	// Bloom/Cuckoo 与空值缓存叠加：前置拦截「一定不存在」的 ID，减少扫号打穿。
-	// 实现为 RedisBloom 模块 CF.*（配置键名保留 bloom_* 兼容）。
+	// VersionCacheTTLSeconds 是详情缓存版本号在进程内缓存的秒数。
+	//
+	// 版本号被编码进缓存键，因此「读 L1」必须先「知道版本号」。若每次都去 Redis 取，
+	// L1 命中也要付一次网络往返，进程内缓存就失去了意义。
+	// 用极短 TTL 缓存版本号即可让 L1 命中真正做到零 Redis IO。
+	//
+	// 取值：0 使用默认值 2 秒；负数表示关闭本缓存（每次读 Redis，保持版本号强即时）。
+	// 代价是其他实例写入后，本实例最多延迟该秒数才切到新键。
+	VersionCacheTTLSeconds int `yaml:"version_cache_ttl_seconds"`
+	NullTTLBase            int `yaml:"null_ttl_base"`
+	NullJitter             int `yaml:"null_jitter"`
+	L2TTLBase              int `yaml:"l2_ttl_base"`
+	L2Jitter               int `yaml:"l2_jitter"`
+	TTLLow                 int `yaml:"ttl_low"`
+	TTLMedium              int `yaml:"ttl_medium"`
+	TTLHigh                int `yaml:"ttl_high"`
+	// 存在性过滤：第三方 RedisBloom（CF.*）+ 空值缓存叠加，前置拦扫号 ID。
+	// 算法在 Redis 模块；本服务仅配置容量/键名。配置键名保留 bloom_* 兼容。
 	BloomEnabled           *bool   `yaml:"bloom_enabled"`
 	BloomExpectedItems     uint64  `yaml:"bloom_expected_items"`
 	BloomFalsePositiveRate float64 `yaml:"bloom_false_positive_rate"`
@@ -480,91 +497,9 @@ func (c *Config) ApplyDefaults() {
 	}
 
 	// KnowPost defaults
-	if c.KnowPost.DetailCache.L1TTLSeconds <= 0 {
-		c.KnowPost.DetailCache.L1TTLSeconds = 60
-	}
-	if c.KnowPost.DetailCache.NullTTLBase <= 0 {
-		c.KnowPost.DetailCache.NullTTLBase = 30
-	}
-	if c.KnowPost.DetailCache.NullJitter <= 0 {
-		c.KnowPost.DetailCache.NullJitter = 31
-	}
-	if c.KnowPost.DetailCache.L2TTLBase <= 0 {
-		c.KnowPost.DetailCache.L2TTLBase = 60
-	}
-	if c.KnowPost.DetailCache.L2Jitter <= 0 {
-		c.KnowPost.DetailCache.L2Jitter = 31
-	}
-	if c.KnowPost.DetailCache.TTLLow <= 0 {
-		c.KnowPost.DetailCache.TTLLow = 30
-	}
-	if c.KnowPost.DetailCache.TTLMedium <= 0 {
-		c.KnowPost.DetailCache.TTLMedium = 60
-	}
-	if c.KnowPost.DetailCache.TTLHigh <= 0 {
-		c.KnowPost.DetailCache.TTLHigh = 300
-	}
-	if c.KnowPost.DetailCache.BloomEnabled == nil {
-		enabled := true
-		c.KnowPost.DetailCache.BloomEnabled = &enabled
-	}
-	if c.KnowPost.DetailCache.BloomExpectedItems == 0 {
-		c.KnowPost.DetailCache.BloomExpectedItems = 1_000_000
-	}
-	if c.KnowPost.DetailCache.BloomFalsePositiveRate <= 0 || c.KnowPost.DetailCache.BloomFalsePositiveRate >= 1 {
-		c.KnowPost.DetailCache.BloomFalsePositiveRate = 0.01
-	}
-	if c.KnowPost.DetailCache.BloomKey == "" {
-		// 默认 cf: 前缀，避免与历史自研 Bloom/Cuckoo 键混用。
-		c.KnowPost.DetailCache.BloomKey = "cf:knowpost:ids"
-	}
+	c.KnowPost.DetailCache.ApplyDefaults()
 
-	// Feed defaults
-	if c.KnowPost.FeedCache.SafeSize <= 0 {
-		c.KnowPost.FeedCache.SafeSize = 50
-	}
-	if c.KnowPost.FeedCache.L1TTLSeconds <= 0 {
-		c.KnowPost.FeedCache.L1TTLSeconds = 15
-	}
-	if c.KnowPost.FeedCache.L2IDListTTLBase <= 0 {
-		c.KnowPost.FeedCache.L2IDListTTLBase = 60
-	}
-	if c.KnowPost.FeedCache.L2IDListJitter <= 0 {
-		c.KnowPost.FeedCache.L2IDListJitter = 31
-	}
-	if c.KnowPost.FeedCache.L2HasMoreTTLBase <= 0 {
-		c.KnowPost.FeedCache.L2HasMoreTTLBase = 10
-	}
-	if c.KnowPost.FeedCache.L2HasMoreJitter <= 0 {
-		c.KnowPost.FeedCache.L2HasMoreJitter = 11
-	}
-	if c.KnowPost.FeedCache.L2ItemTTLBase <= 0 {
-		c.KnowPost.FeedCache.L2ItemTTLBase = 60
-	}
-	if c.KnowPost.FeedCache.L2ItemJitter <= 0 {
-		c.KnowPost.FeedCache.L2ItemJitter = 31
-	}
-	if c.KnowPost.FeedCache.L2MineTTLBase <= 0 {
-		c.KnowPost.FeedCache.L2MineTTLBase = 30
-	}
-	if c.KnowPost.FeedCache.L2MineJitter <= 0 {
-		c.KnowPost.FeedCache.L2MineJitter = 21
-	}
-	if c.KnowPost.FeedCache.L1MineTTLSeconds <= 0 {
-		c.KnowPost.FeedCache.L1MineTTLSeconds = 30
-	}
-	if c.KnowPost.FeedCache.ExtendTTLBase <= 0 {
-		c.KnowPost.FeedCache.ExtendTTLBase = 60
-	}
-	if c.KnowPost.FeedCache.TTLLow <= 0 {
-		c.KnowPost.FeedCache.TTLLow = 30
-	}
-	if c.KnowPost.FeedCache.TTLMedium <= 0 {
-		c.KnowPost.FeedCache.TTLMedium = 60
-	}
-	if c.KnowPost.FeedCache.TTLHigh <= 0 {
-		c.KnowPost.FeedCache.TTLHigh = 300
-	}
+	c.KnowPost.FeedCache.ApplyDefaults()
 
 	// Relation defaults
 	if c.Relation.BigVThreshold <= 0 {
@@ -694,4 +629,124 @@ func LoadConfig(path string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// FanoutConfig 控制推拉结合的信息流扩散。
+//
+// 各字段的取舍说明见 internal/fanout/config.go 中同名字段的注释。
+type FanoutConfig struct {
+	// CelebrityThreshold 是「大 V」的粉丝数阈值，超过则该作者的帖子改由读者拉取。
+	CelebrityThreshold int `yaml:"celebrity_threshold"`
+	// BatchSize 是每批推送的粉丝数。
+	BatchSize int `yaml:"batch_size"`
+	// MaxFans 是单次写扩散触达粉丝数的兜底上限。
+	MaxFans int `yaml:"max_fans"`
+	// TimelineMaxItems 是收件箱保留条数，同时是首页信息流的深度上限。
+	TimelineMaxItems int `yaml:"timeline_max_items"`
+	// TimelineTTLHours 是收件箱过期小时数。
+	TimelineTTLHours int `yaml:"timeline_ttl_hours"`
+	// AuthorBoxMaxItems 是作者发件箱保留条数，决定「拉」能覆盖的历史深度。
+	AuthorBoxMaxItems int `yaml:"author_box_max_items"`
+	// AuthorBoxTTLHours 是发件箱过期小时数。
+	AuthorBoxTTLHours int `yaml:"author_box_ttl_hours"`
+	// FollowBackfillLimit 是关注时从对方发件箱回填的条数，0 表示不回填。
+	FollowBackfillLimit int `yaml:"follow_backfill_limit"`
+	// MaxPullAuthors 是读路径单次最多拉取的大 V 数量。
+	MaxPullAuthors int `yaml:"max_pull_authors"`
+}
+
+// ApplyDefaults 为 KnowPostDetailCacheConfig 填充缺省值。
+//
+// 这是该节默认值的**唯一出处**：全局 ApplyDefaults 与业务侧的零配置回退
+// （detailCacheConfig）都调用本方法，杜绝“两处数字靠注释保持一致”的双源漂移。
+func (c *KnowPostDetailCacheConfig) ApplyDefaults() {
+	if c.L1TTLSeconds <= 0 {
+		c.L1TTLSeconds = 60
+	}
+	if c.NullTTLBase <= 0 {
+		c.NullTTLBase = 30
+	}
+	if c.NullJitter <= 0 {
+		c.NullJitter = 31
+	}
+	if c.L2TTLBase <= 0 {
+		c.L2TTLBase = 60
+	}
+	if c.L2Jitter <= 0 {
+		c.L2Jitter = 31
+	}
+	if c.TTLLow <= 0 {
+		c.TTLLow = 30
+	}
+	if c.TTLMedium <= 0 {
+		c.TTLMedium = 60
+	}
+	if c.TTLHigh <= 0 {
+		c.TTLHigh = 300
+	}
+	if c.BloomEnabled == nil {
+		enabled := true
+		c.BloomEnabled = &enabled
+	}
+	if c.BloomExpectedItems == 0 {
+		c.BloomExpectedItems = 1_000_000
+	}
+	if c.BloomFalsePositiveRate <= 0 || c.BloomFalsePositiveRate >= 1 {
+		c.BloomFalsePositiveRate = 0.01
+	}
+	if c.BloomKey == "" {
+		// 默认 cf: 前缀，标明第三方 RedisBloom CF 键（非历史进程内过滤器键）。
+		c.BloomKey = "cf:knowpost:ids"
+	}
+}
+
+// ApplyDefaults 为 KnowPostFeedCacheConfig 填充缺省值。
+//
+// 同 KnowPostDetailCacheConfig.ApplyDefaults：默认值单一出处，供全局装配与零配置单测共用。
+func (c *KnowPostFeedCacheConfig) ApplyDefaults() {
+	if c.SafeSize <= 0 {
+		c.SafeSize = 50
+	}
+	if c.L1TTLSeconds <= 0 {
+		c.L1TTLSeconds = 15
+	}
+	if c.L2IDListTTLBase <= 0 {
+		c.L2IDListTTLBase = 60
+	}
+	if c.L2IDListJitter <= 0 {
+		c.L2IDListJitter = 31
+	}
+	if c.L2HasMoreTTLBase <= 0 {
+		c.L2HasMoreTTLBase = 10
+	}
+	if c.L2HasMoreJitter <= 0 {
+		c.L2HasMoreJitter = 11
+	}
+	if c.L2ItemTTLBase <= 0 {
+		c.L2ItemTTLBase = 60
+	}
+	if c.L2ItemJitter <= 0 {
+		c.L2ItemJitter = 31
+	}
+	if c.L2MineTTLBase <= 0 {
+		c.L2MineTTLBase = 30
+	}
+	if c.L2MineJitter <= 0 {
+		c.L2MineJitter = 21
+	}
+	if c.L1MineTTLSeconds <= 0 {
+		c.L1MineTTLSeconds = 30
+	}
+	if c.ExtendTTLBase <= 0 {
+		c.ExtendTTLBase = 60
+	}
+	if c.TTLLow <= 0 {
+		c.TTLLow = 30
+	}
+	if c.TTLMedium <= 0 {
+		c.TTLMedium = 60
+	}
+	if c.TTLHigh <= 0 {
+		c.TTLHigh = 300
+	}
 }

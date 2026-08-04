@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"math/rand"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/pkg/config"
@@ -21,12 +19,6 @@ import (
 // feedLayoutVer 定义 Feed 列表缓存的布局版本号。
 // 用于缓存键编码，递增版本号可使旧缓存整体失效。
 const feedLayoutVer = 1
-
-const (
-	publicFeedVersionKey = "feed:public:version"
-	mineFeedVersionKey   = "feed:mine:version:%d"
-	secondsPerHour       = 3600
-)
 
 // KnowPostFeedService 实现基于碎片缓存架构的 Feed 列表流读取。
 //
@@ -52,16 +44,24 @@ const (
 //
 // TTL / 分页上限统一从 cfg.KnowPost.FeedCache 读取（见 feedCacheTTLValues），
 // ApplyDefaults 保证缺省值与历史硬编码常量一致。
+// feedEngagement 是 Feed 列表对计数模块的最小依赖（消费侧窄接口，理由见 detailEngagement）。
+type feedEngagement interface {
+	GetCountsBatch(ctx context.Context, entityType string, entityIDs, metrics []string) (map[string]map[string]int32, error)
+	BatchIsLiked(ctx context.Context, userID uint64, entityType string, entityIDs []string) (map[string]bool, error)
+	BatchIsFaved(ctx context.Context, userID uint64, entityType string, entityIDs []string) (map[string]bool, error)
+}
+
 type KnowPostFeedService struct {
 	repo     Repo
 	redis    *redis.Client
-	l1Public *PrefixCache
-	l1Mine   *PrefixCache
+	l1Public *cache.PrefixCache
+	l1Mine   *cache.PrefixCache
 	hotKey   *cache.HotKeyDetector
-	counter  CounterClient
-	sf       singleflight.Group
+	counter  feedEngagement
 	logger   *zap.Logger
 	cfg      *config.KnowPostFeedCacheConfig
+	// homeTimeline 提供关注流的帖子 ID（由扩散模块注入，可为 nil）。
+	homeTimeline HomeTimelineReader
 }
 
 // FeedCacheInvalidator 暴露知文写操作所需的 feed 缓存失效能力。
@@ -71,21 +71,21 @@ type FeedCacheInvalidator interface {
 
 // feedCacheParams 是 Feed 缓存运行时参数快照，来自 cfg 或默认值。
 type feedCacheParams struct {
-	safeSize     int
-	l1PublicTTL  int
-	idListBase   int
-	idListJitter int
-	hasMoreBase  int
+	safeSize      int
+	l1PublicTTL   int
+	idListBase    int
+	idListJitter  int
+	hasMoreBase   int
 	hasMoreJitter int
-	itemBase     int
-	itemJitter   int
-	mineL2Base   int
-	mineL2Jitter int
-	l1MineTTL    int
-	extendBase   int
-	ttlLow       int
-	ttlMedium    int
-	ttlHigh      int
+	itemBase      int
+	itemJitter    int
+	mineL2Base    int
+	mineL2Jitter  int
+	l1MineTTL     int
+	extendBase    int
+	ttlLow        int
+	ttlMedium     int
+	ttlHigh       int
 }
 
 // feedCacheTTLValues 返回 Feed 缓存相关 TTL / 分页参数。
@@ -93,33 +93,30 @@ type feedCacheParams struct {
 // 优先使用 cfg（由 bootstrap 注入 &cfg.KnowPost.FeedCache），
 // cfg 为 nil 时回退到与 ApplyDefaults 一致的历史默认值，保证单测零配置可跑。
 func (s *KnowPostFeedService) feedCacheTTLValues() feedCacheParams {
-	if s != nil && s.cfg != nil {
-		fc := s.cfg
-		return feedCacheParams{
-			safeSize:      fc.SafeSize,
-			l1PublicTTL:   fc.L1TTLSeconds,
-			idListBase:    fc.L2IDListTTLBase,
-			idListJitter:  fc.L2IDListJitter,
-			hasMoreBase:   fc.L2HasMoreTTLBase,
-			hasMoreJitter: fc.L2HasMoreJitter,
-			itemBase:      fc.L2ItemTTLBase,
-			itemJitter:    fc.L2ItemJitter,
-			mineL2Base:    fc.L2MineTTLBase,
-			mineL2Jitter:  fc.L2MineJitter,
-			l1MineTTL:     fc.L1MineTTLSeconds,
-			extendBase:    fc.ExtendTTLBase,
-			ttlLow:        fc.TTLLow,
-			ttlMedium:     fc.TTLMedium,
-			ttlHigh:       fc.TTLHigh,
-		}
+	var cfgPtr *config.KnowPostFeedCacheConfig
+	if s != nil {
+		cfgPtr = s.cfg
 	}
+	// cfg 为 nil 时走与全局装配同一条默认值路径（零值节 + ApplyDefaults），
+	// 默认数字只在 pkg/config 一处维护——此前这里有一张手抄回退表，
+	// 与 ApplyDefaults 的一致性只能靠注释约定。
+	fc := feedCacheConfig(cfgPtr)
 	return feedCacheParams{
-		safeSize: 50, l1PublicTTL: 15,
-		idListBase: 60, idListJitter: 31,
-		hasMoreBase: 10, hasMoreJitter: 11,
-		itemBase: 60, itemJitter: 31,
-		mineL2Base: 30, mineL2Jitter: 21, l1MineTTL: 30,
-		extendBase: 60, ttlLow: 30, ttlMedium: 60, ttlHigh: 300,
+		safeSize:      fc.SafeSize,
+		l1PublicTTL:   fc.L1TTLSeconds,
+		idListBase:    fc.L2IDListTTLBase,
+		idListJitter:  fc.L2IDListJitter,
+		hasMoreBase:   fc.L2HasMoreTTLBase,
+		hasMoreJitter: fc.L2HasMoreJitter,
+		itemBase:      fc.L2ItemTTLBase,
+		itemJitter:    fc.L2ItemJitter,
+		mineL2Base:    fc.L2MineTTLBase,
+		mineL2Jitter:  fc.L2MineJitter,
+		l1MineTTL:     fc.L1MineTTLSeconds,
+		extendBase:    fc.ExtendTTLBase,
+		ttlLow:        fc.TTLLow,
+		ttlMedium:     fc.TTLMedium,
+		ttlHigh:       fc.TTLHigh,
 	}
 }
 
@@ -144,10 +141,10 @@ func jitterN(n int) int {
 func NewKnowPostFeedService(
 	repo Repo,
 	redisClient *redis.Client,
-	l1Public *PrefixCache,
-	l1Mine *PrefixCache,
+	l1Public *cache.PrefixCache,
+	l1Mine *cache.PrefixCache,
 	hotKey *cache.HotKeyDetector,
-	counter CounterClient,
+	counter feedEngagement,
 	logger *zap.Logger,
 	cfg *config.KnowPostFeedCacheConfig,
 ) *KnowPostFeedService {
@@ -161,30 +158,6 @@ func NewKnowPostFeedService(
 		logger:   logger,
 		cfg:      cfg,
 	}
-}
-
-// idsPool 为 GetMineFeed 中的临时 []uint64 切片提供复用。
-var idsPool = sync.Pool{
-	New: func() any {
-		ids := make([]uint64, 0, 50)
-		return &ids
-	},
-}
-
-// itemKeysPool 为 assembleFromCache 中的临时 []string 切片提供复用。
-var itemKeysPool = sync.Pool{
-	New: func() any {
-		keys := make([]string, 0, 50)
-		return &keys
-	},
-}
-
-// itemIDsPool 为 enrichItems 中的临时 []string 切片提供复用。
-var itemIDsPool = sync.Pool{
-	New: func() any {
-		ids := make([]string, 0, 50)
-		return &ids
-	},
 }
 
 // ============================================================================
@@ -219,13 +192,22 @@ func (s *KnowPostFeedService) GetPublicFeed(ctx context.Context, page, size int,
 	safeSize := clamp(size, 1, p.safeSize)
 	safePage := max(page, 1)
 	feedVersion := s.currentPublicFeedVersion(ctx)
-	localPageKey := fmt.Sprintf("feed:public:%d:%d:v%d:%d", safeSize, safePage, feedLayoutVer, feedVersion)
+	localPageKey := publicFeedPageLocalKey(safeSize, safePage, feedVersion)
 
-	hourSlot := time.Now().Unix() / secondsPerHour
-	idsKey := fmt.Sprintf("feed:public:ids:%d:%d:%d:%d", feedVersion, safeSize, hourSlot, safePage)
+	// 键里只保留 feedVersion + size + page 三个维度。
+	//
+	// WHY 移除原先的 hourSlot 维度：
+	//
+	//	原实现在键里额外编了一个小时槽（Unix 秒 / 3600），注释称其用于
+	//	「控制热门时间窗口失效时的影响范围」。但 InvalidateAfterPostMutation 递增的
+	//	feedVersion 是**全局**的——任何一篇知文变更都会让全站所有分页缓存一起失效，
+	//	失效粒度已经是「全部」，再按小时分槽不可能缩小任何影响范围。
+	//	它唯一的实际效果是把同一份流量切碎到更多键上：整点跨越时全部键换名，
+	//	命中率白掉一截。两个失效机制不构成组合关系，因此只保留版本号这一个。
+	idsKey := publicFeedIDsKey(feedVersion, safeSize, safePage)
 	hasMoreKey := idsKey + ":hasMore"
 
-	if resp := s.getPublicFeedL1(ctx, localPageKey, safePage, safeSize, currentUserID); resp != nil {
+	if resp := s.getPublicFeedL1(ctx, localPageKey, currentUserID); resp != nil {
 		return resp, nil
 	}
 	if resp := s.getPublicFeedL2(ctx, idsKey, hasMoreKey, safePage, safeSize, currentUserID, localPageKey); resp != nil {
@@ -234,36 +216,53 @@ func (s *KnowPostFeedService) GetPublicFeed(ctx context.Context, page, size int,
 	return s.getPublicFeedUnderLock(ctx, idsKey, hasMoreKey, localPageKey, safePage, safeSize, currentUserID)
 }
 
-func (s *KnowPostFeedService) getPublicFeedL1(ctx context.Context, localPageKey string, safePage, safeSize int, currentUserID *uint64) *FeedPageResponse {
+// getPublicFeedL1 读取 L1 整页缓存，命中则叠加当前用户状态后返回。
+//
+// 缓存中存放的始终是「公共视图」（不含 Liked/Faved），用户维度状态在此处即时叠加，
+// 原因见 withUserState。
+func (s *KnowPostFeedService) getPublicFeedL1(ctx context.Context, localPageKey string, currentUserID *uint64) *FeedPageResponse {
 	val, err := s.l1Public.Get([]byte(localPageKey))
 	if err != nil {
 		return nil
 	}
-	resp, parseErr := s.parseFeedPage(val)
+	shared, parseErr := s.parseFeedPage(val)
 	if parseErr != nil {
 		return nil
 	}
-	for _, item := range resp.Items {
-		s.recordItemHotKey(ctx, item.ID)
-	}
-	return &FeedPageResponse{
-		Items:   resp.Items,
-		Page:    resp.Page,
-		Size:    resp.Size,
-		HasMore: resp.HasMore,
-	}
+	s.recordItemHotKeys(ctx, shared.Items)
+	return s.withUserState(ctx, shared, currentUserID)
 }
 
 func (s *KnowPostFeedService) getPublicFeedL2(ctx context.Context, idsKey, hasMoreKey string, safePage, safeSize int, currentUserID *uint64, localPageKey string) *FeedPageResponse {
-	resp := s.assembleFromCache(ctx, idsKey, hasMoreKey, safePage, safeSize, currentUserID)
-	if resp == nil {
+	shared := s.assembleFromCache(ctx, idsKey, hasMoreKey, safePage, safeSize)
+	if shared == nil {
 		return nil
 	}
-	s.cacheFeedPage(localPageKey, resp, s.l1Public)
-	for _, item := range resp.Items {
-		s.recordItemHotKey(ctx, item.ID)
+	s.cacheFeedPage(localPageKey, shared, s.l1Public)
+	s.recordItemHotKeys(ctx, shared.Items)
+	return s.withUserState(ctx, shared, currentUserID)
+}
+
+// withUserState 返回叠加了当前用户点赞/收藏状态的响应副本。
+//
+// WHY 用户状态一律在缓存之外叠加：
+//
+//	公共 Feed 的 L1 整页缓存键是 "feed:public:{size}:{page}:v{layout}:{version}"，
+//	不含用户 ID——它按设计就是**所有用户共享**的一份数据。
+//	一旦把某个用户的 Liked/Faved 写进这份共享缓存，后续命中该键的其他用户
+//	会读到别人的点赞收藏状态（跨用户串号）。
+//	因此缓存层只保存与用户无关的公共视图，用户维度状态在每次读出后即时叠加。
+func (s *KnowPostFeedService) withUserState(ctx context.Context, shared *FeedPageResponse, currentUserID *uint64) *FeedPageResponse {
+	items := s.enrichItems(ctx, shared.Items, currentUserID)
+	if len(items) == 0 {
+		items = []FeedItemResponse{}
 	}
-	return resp
+	return &FeedPageResponse{
+		Items:   items,
+		Page:    shared.Page,
+		Size:    shared.Size,
+		HasMore: shared.HasMore,
+	}
 }
 
 // getPublicFeedUnderLock 在 Redis 看门狗分布式锁保护下从 MySQL 查询公共 Feed。
@@ -300,9 +299,9 @@ func (s *KnowPostFeedService) getPublicFeedUnderLock(ctx context.Context, idsKey
 	lockKey := "lock:" + idsKey
 	return cacheReadThrough(ctx, s.redis, lockKey,
 		func(ctx context.Context) (*FeedPageResponse, bool, error) {
-			if resp := s.assembleFromCache(ctx, idsKey, hasMoreKey, page, size, currentUserID); resp != nil {
-				s.cacheFeedPage(localPageKey, resp, s.l1Public)
-				return resp, true, nil
+			if shared := s.assembleFromCache(ctx, idsKey, hasMoreKey, page, size); shared != nil {
+				s.cacheFeedPage(localPageKey, shared, s.l1Public)
+				return s.withUserState(ctx, shared, currentUserID), true, nil
 			}
 			return nil, false, nil
 		},
@@ -320,7 +319,7 @@ func (s *KnowPostFeedService) getPublicFeedUnderLock(ctx context.Context, idsKey
 
 			items := s.mapRowsToItems(ctx, rows, currentUserID, false)
 
-			resp := &FeedPageResponse{
+			shared := &FeedPageResponse{
 				Items:   items,
 				Page:    page,
 				Size:    size,
@@ -328,18 +327,9 @@ func (s *KnowPostFeedService) getPublicFeedUnderLock(ctx context.Context, idsKey
 			}
 
 			s.writeFragmentCaches(ctx, idsKey, hasMoreKey, size, rows, items, hasMore)
-			s.cacheFeedPage(localPageKey, resp, s.l1Public)
+			s.cacheFeedPage(localPageKey, shared, s.l1Public)
 
-			enriched := s.enrichItems(ctx, items, currentUserID)
-			if len(enriched) == 0 {
-				enriched = []FeedItemResponse{}
-			}
-			return &FeedPageResponse{
-				Items:   enriched,
-				Page:    page,
-				Size:    size,
-				HasMore: hasMore,
-			}, nil
+			return s.withUserState(ctx, shared, currentUserID), nil
 		},
 	)
 }
@@ -347,61 +337,8 @@ func (s *KnowPostFeedService) getPublicFeedUnderLock(ctx context.Context, idsKey
 // ============================================================================
 // 获取我的已发布内容
 // ============================================================================
-
-// GetMineFeed 返回当前用户的 Feed 时间线（写扩散优先，降级到读扩散）。
-//
-// 读取路径：
-//  1. 先尝试从 timeline:{user_id} ZSet 读取 post_id 列表（写扩散路径）
-//  2. 如果 ZSet 有数据，按 post_id 批量查 know_posts 详情
-//  3. 如果 ZSet 为空或只有部分数据，降级到原来的读扩散路径
-func (s *KnowPostFeedService) GetMineFeed(ctx context.Context, userID uint64, page, size int) (*FeedPageResponse, error) {
-	p := s.feedCacheTTLValues()
-	safeSize := clamp(size, 1, p.safeSize)
-	safePage := max(page, 1)
-	offset := (safePage - 1) * safeSize
-
-	timelineKey := fmt.Sprintf("timeline:%d", userID)
-	memberIDs, err := s.redis.ZRevRange(ctx, timelineKey, int64(offset), int64(offset+safeSize-1)).Result()
-	if err == nil && len(memberIDs) > 0 {
-		idsPtr := idsPool.Get().(*[]uint64)
-		ids := *idsPtr
-		ids = ids[:0]
-		for _, idStr := range memberIDs {
-			if id, parseErr := strconv.ParseUint(idStr, 10, 64); parseErr == nil {
-				ids = append(ids, id)
-			}
-		}
-		if len(ids) > 0 {
-			rows, dbErr := s.repo.FindByIDs(ctx, ids)
-			idsPtr = &ids
-			idsPool.Put(idsPtr)
-			if dbErr == nil && len(rows) > 0 {
-				items := s.mapRowsToItems(ctx, rows, &userID, true)
-				enriched := s.enrichItems(ctx, items, &userID)
-
-				total, totalErr := s.redis.ZCard(ctx, timelineKey).Result()
-				hasMore := false
-				if totalErr == nil {
-					hasMore = int(offset+safeSize) < int(total)
-				} else {
-					hasMore = len(rows) >= safeSize
-				}
-
-				return &FeedPageResponse{
-					Items:   enriched,
-					Page:    safePage,
-					Size:    safeSize,
-					HasMore: hasMore,
-				}, nil
-			}
-		} else {
-			idsPtr = &ids
-			idsPool.Put(idsPtr)
-		}
-	}
-
-	return s.GetMyPublished(ctx, userID, page, size)
-}
+// 获取我的已发布内容
+// ============================================================================
 
 // GetMyPublished 返回当前用户已发布的知文列表（自己的"我的 Feed"）。
 //
@@ -431,68 +368,51 @@ func (s *KnowPostFeedService) GetMyPublished(ctx context.Context, userID uint64,
 	safeSize := clamp(size, 1, p.safeSize)
 	safePage := max(page, 1)
 	feedVersion := s.currentMineFeedVersion(ctx, userID)
-	key := fmt.Sprintf("feed:mine:%d:%d:%d:%d", userID, safeSize, safePage, feedVersion)
+	key := mineFeedPageKey(userID, safeSize, safePage, feedVersion)
 
-	// L1：freecache
-	if val, err := s.l1Mine.Get([]byte(key)); err == nil {
-		resp, parseErr := s.parseFeedPage(val)
-		if parseErr == nil {
-			if s.hotKey != nil {
-				s.hotKey.Record(key)
-			}
-			return resp, nil
+	// 「我的已发布」是整页缓存（更新频率低、数据量有限，碎片化不划算），
+	// L1→L2→锁内回源的编排复用 cache.Tiered；本方法只提供键、TTL 与加载器。
+	//
+	// 与旧实现的两个行为差异（均为改进）：
+	//  1. 回源加了分布式锁 + double-check——此前该路径无击穿保护；
+	//  2. 返回前统一叠加当前用户的 liked/faved——此前三个列表接口只有部分叠加，
+	//     同一字段是否出现取决于走了哪条代码路径。
+	tiered := &cache.Tiered[*FeedPageResponse]{
+		L1:           s.l1Mine,
+		Redis:        s.redis,
+		Logger:       s.logger,
+		Encode:       func(v *FeedPageResponse) ([]byte, error) { return json.Marshal(v) },
+		Decode:       parseJSON[*FeedPageResponse],
+		L1TTLSeconds: p.l1MineTTL,
+		L2TTL: func() time.Duration {
+			return time.Duration(p.mineL2Base+jitterN(p.mineL2Jitter)) * time.Second
+		},
+		LockKey:     lockKeyFor(key),
+		LockOptions: knowPostLockOptions(),
+		LockRetry:   knowPostLockRetryInterval,
+	}
+
+	shared, _, err := tiered.Get(ctx, key, func(ctx context.Context) (*FeedPageResponse, bool, error) {
+		offset := (safePage - 1) * safeSize
+		rows, dbErr := s.repo.ListMyPublished(ctx, userID, safeSize+1, offset)
+		if dbErr != nil {
+			return nil, false, fmt.Errorf("get my published: list: %w", dbErr)
 		}
-	}
-
-	// L2：Redis（`我的 feed` 直接缓存整页，结构比碎片缓存更简单）
-	cached, err := s.redis.Get(ctx, key).Result()
-	if err == nil && cached != "" {
-		resp, parseErr := s.parseFeedPage([]byte(cached))
-		if parseErr == nil {
-			s.l1Mine.Set([]byte(key), []byte(cached), p.l1MineTTL)
-			if s.hotKey != nil {
-				s.hotKey.Record(key)
-			}
-			return resp, nil
+		hasMore := len(rows) > safeSize
+		if hasMore {
+			rows = rows[:safeSize]
 		}
-	}
-
-	// 查询数据库
-	offset := (safePage - 1) * safeSize
-	rows, err := s.repo.ListMyPublished(ctx, userID, safeSize+1, offset)
+		items := s.mapRowsToItems(ctx, rows, &userID, true)
+		return &FeedPageResponse{Items: items, Page: safePage, Size: safeSize, HasMore: hasMore}, true, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("get my published: list: %w", err)
+		return nil, err
 	}
 
-	hasMore := len(rows) > safeSize
-	if hasMore {
-		rows = rows[:safeSize]
-	}
-
-	items := s.mapRowsToItems(ctx, rows, &userID, true)
-
-	resp := &FeedPageResponse{
-		Items:   items,
-		Page:    safePage,
-		Size:    safeSize,
-		HasMore: hasMore,
-	}
-
-	// 回填 L2 和 L1
-	jsonBytes, err := json.Marshal(resp)
-	if err != nil {
-		return resp, nil
-	}
-	baseTTL := p.mineL2Base + jitterN(p.mineL2Jitter)
-	if setErr := s.redis.Set(ctx, key, string(jsonBytes), time.Duration(baseTTL)*time.Second).Err(); setErr != nil {
-		s.logger.Warn("failed to set mine feed L2 cache", zap.String("key", key), zap.Error(setErr))
-	}
-	s.l1Mine.Set([]byte(key), jsonBytes, p.l1MineTTL)
 	if s.hotKey != nil {
 		s.hotKey.Record(key)
 	}
-
-	return resp, nil
+	return s.withUserState(ctx, shared, &userID), nil
 }
 
 // ============================================================================
@@ -528,11 +448,11 @@ func (s *KnowPostFeedService) GetMyPublished(ctx context.Context, userID uint64,
 //   - hasMoreKey: string，Redis 键名，存储 hasMore 标记（"1" 或 "0"）。
 //   - page: int，当前页码，用于构造响应。
 //   - size: int，每页条数。
-//   - currentUserID: *uint64，当前用户（可选），用于 enrichItems 叠加点赞/收藏状态。
 //
 // 返回值：
-//   - *FeedPageResponse: 若缓存完整命中则返回已组装的响应；若任意碎片缺失则返回 nil。
-func (s *KnowPostFeedService) assembleFromCache(ctx context.Context, idsKey, hasMoreKey string, page, size int, currentUserID *uint64) *FeedPageResponse {
+//   - *FeedPageResponse: 若缓存完整命中则返回组装出的**公共视图**（不含用户维度状态，
+//     由调用方通过 withUserState 叠加）；若任意碎片缺失则返回 nil。
+func (s *KnowPostFeedService) assembleFromCache(ctx context.Context, idsKey, hasMoreKey string, page, size int) *FeedPageResponse {
 	// 读取 ID 列表
 	idStrs, err := s.redis.LRange(ctx, idsKey, 0, int64(size-1)).Result()
 	if err != nil || len(idStrs) == 0 {
@@ -540,14 +460,9 @@ func (s *KnowPostFeedService) assembleFromCache(ctx context.Context, idsKey, has
 	}
 
 	// 批量读取条目碎片
-	itemKeysPtr := itemKeysPool.Get().(*[]string)
-	defer func() {
-		itemKeysPool.Put(itemKeysPtr)
-	}()
-	itemKeys := *itemKeysPtr
-	itemKeys = itemKeys[:0]
-	for _, idStr := range idStrs {
-		itemKeys = append(itemKeys, "feed:item:"+idStr)
+	itemKeys := make([]string, len(idStrs))
+	for i, idStr := range idStrs {
+		itemKeys[i] = feedItemKey(idStr)
 	}
 	itemJsons, err := s.redis.MGet(ctx, itemKeys...).Result()
 	if err != nil {
@@ -571,24 +486,15 @@ func (s *KnowPostFeedService) assembleFromCache(ctx context.Context, idsKey, has
 		}
 		items = append(items, item)
 	}
-	// 读取 hasMore 软缓存
-	hasMore := false
-	hasMoreStr, err := s.redis.Get(ctx, hasMoreKey).Result()
-	if err == nil {
+
+	// 读取 hasMore 软缓存；标记缺失时降级为「满页即可能还有更多」
+	hasMore := len(items) == size
+	if hasMoreStr, getErr := s.redis.Get(ctx, hasMoreKey).Result(); getErr == nil {
 		hasMore = hasMoreStr == "1"
-	} else {
-		hasMore = len(items) == size // 降级: 满页说明可能还有更多
-	}
-
-	// 叠加当前用户状态
-	enriched := s.enrichItems(ctx, items, currentUserID)
-
-	if len(enriched) == 0 {
-		enriched = []FeedItemResponse{}
 	}
 
 	return &FeedPageResponse{
-		Items:   enriched,
+		Items:   items,
 		Page:    page,
 		Size:    size,
 		HasMore: hasMore,
@@ -607,8 +513,6 @@ func (s *KnowPostFeedService) assembleFromCache(ctx context.Context, idsKey, has
 //     因为它只是辅助标记，过期后 fallback 逻辑也可正常工作）。
 //  3. 条目碎片：对每个 FeedItemResponse 使用 Set 写入单独的键
 //     "feed:item:{id}"，TTL：60-90 秒。
-//  4. 页注册：使用 SAdd 将 idsKey 注册到 "feed:public:pages" 集合中，
-//     便于后续批量失效（虽然当前版本未使用此集合，但为未来维护留下了扩展点）。
 //
 // WHY 使用 LPush 而非 RPush：
 // 为了与 List 的 LRange 读取配合，LPush + LRange(0, N-1) 可以读取最新写入的 N 个元素。
@@ -625,7 +529,6 @@ func (s *KnowPostFeedService) assembleFromCache(ctx context.Context, idsKey, has
 func (s *KnowPostFeedService) writeFragmentCaches(ctx context.Context, idsKey, hasMoreKey string, size int, rows []KnowPostFeedRow, items []FeedItemResponse, hasMore bool) {
 	s.writeFeedIDListCache(ctx, idsKey, hasMoreKey, rows, hasMore)
 	s.writeFeedItemCaches(ctx, items)
-	s.registerFeedPageKey(ctx, idsKey)
 }
 
 func (s *KnowPostFeedService) writeFeedIDListCache(ctx context.Context, idsKey, hasMoreKey string, rows []KnowPostFeedRow, hasMore bool) {
@@ -654,7 +557,7 @@ func (s *KnowPostFeedService) writeFeedItemCaches(ctx context.Context, items []F
 	p := s.feedCacheTTLValues()
 	pipe := s.redis.Pipeline()
 	for _, item := range items {
-		itemKey := "feed:item:" + item.ID
+		itemKey := feedItemKey(item.ID)
 		jsonBytes, err := json.Marshal(item)
 		if err != nil {
 			s.logger.Warn("failed to marshal feed item for cache", zap.String("itemID", item.ID), zap.Error(err))
@@ -665,15 +568,6 @@ func (s *KnowPostFeedService) writeFeedItemCaches(ctx context.Context, items []F
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		s.logger.Warn("failed to pipeline feed item cache entries", zap.Error(err))
-	}
-}
-
-func (s *KnowPostFeedService) registerFeedPageKey(ctx context.Context, idsKey string) {
-	if err := s.redis.SAdd(ctx, "feed:public:pages", idsKey).Err(); err != nil {
-		s.logger.Warn("failed to register feed page key", zap.String("idsKey", idsKey), zap.Error(err))
-	}
-	if err := s.redis.Expire(ctx, "feed:public:pages", 24*time.Hour).Err(); err != nil {
-		s.logger.Warn("failed to set expire on feed public pages set", zap.Error(err))
 	}
 }
 
@@ -711,8 +605,8 @@ func (s *KnowPostFeedService) InvalidateAfterPostMutation(ctx context.Context, p
 	if s.redis == nil || s.logger == nil {
 		return
 	}
-	itemKey := "feed:item:" + strconv.FormatUint(postID, 10)
-	mineKey := fmt.Sprintf(mineFeedVersionKey, creatorID)
+	itemKey := feedItemKeyU(postID)
+	mineKey := mineFeedVersionKey(creatorID)
 
 	if err := invalidateFeedScript.Run(ctx, s.redis, []string{itemKey, publicFeedVersionKey, mineKey}).Err(); err != nil {
 		s.logger.Warn("failed to invalidate feed caches",
@@ -721,6 +615,11 @@ func (s *KnowPostFeedService) InvalidateAfterPostMutation(ctx context.Context, p
 			zap.Error(err),
 		)
 	}
+
+	// 版本号已在 Redis 递增，同步作废本实例的版本号短缓存，保证自写自读立即切换新键。
+	v := s.feedVersions()
+	v.Drop(publicFeedVersionKey)
+	v.Drop(mineKey)
 }
 
 // ============================================================================
@@ -818,23 +717,19 @@ func (s *KnowPostFeedService) enrichItems(ctx context.Context, items []FeedItemR
 		return items
 	}
 
-	itemIDsPtr := itemIDsPool.Get().(*[]string)
-	itemIDs := *itemIDsPtr
-	itemIDs = itemIDs[:0]
-	for _, item := range items {
-		itemIDs = append(itemIDs, item.ID)
+	itemIDs := make([]string, len(items))
+	for i, item := range items {
+		itemIDs[i] = item.ID
 	}
 
 	likedMap, err := s.counter.BatchIsLiked(ctx, *userID, "knowpost", itemIDs)
 	if err != nil {
-		s.logger.Warn("feed: batch is liked failed", zap.Error(err))
+		s.logWarn("feed: batch is liked failed", err)
 	}
 	favedMap, favErr := s.counter.BatchIsFaved(ctx, *userID, "knowpost", itemIDs)
 	if favErr != nil {
-		s.logger.Warn("feed: batch is faved failed", zap.Error(favErr))
+		s.logWarn("feed: batch is faved failed", favErr)
 	}
-	itemIDsPtr = &itemIDs
-	itemIDsPool.Put(itemIDsPtr)
 
 	enriched := make([]FeedItemResponse, len(items))
 	for i, item := range items {
@@ -853,27 +748,76 @@ func (s *KnowPostFeedService) enrichItems(ctx context.Context, items []FeedItemR
 	return enriched
 }
 
-// recordItemHotKey 记录某个 feed 条目为热点，并酌情延长其 Redis 碎片缓存的 TTL。
+// batchExtendFeedItemTTLScript 在一次调用内为多个碎片缓存做「只增不减」的 TTL 延长。
 //
-// 功能：当用户在查看公共 Feed 时，此方法会被调用以记录每个展示条目的访问行为。
-// HotKeyDetector 通过本地映射 + Redis Hash 滑动窗口统计每个 key 的跨实例访问频率，
-// 当频率超过阈值时，会"标记"该 key 为热点。后续通过 TtlForPublic 可以根据热度
-// 计算一个更长的 TTL。
+//	KEYS[i] = 待延长的 feed:item 键
+//	ARGV[i] = 该键的目标 TTL（秒），与 KEYS[i] 一一对应
 //
-// TTL 延长使用 Lua 脚本保证只增不减，多实例并发安全。
-func (s *KnowPostFeedService) recordItemHotKey(ctx context.Context, itemID string) {
-	if s.hotKey == nil {
+// 语义与 extendTTLDualScript 一致：仅当键存在且当前 TTL 小于目标值时才 EXPIRE，
+// 因此多实例并发延长同一键不会互相把 TTL 改短。
+var batchExtendFeedItemTTLScript = redis.NewScript(`
+for i = 1, #KEYS do
+  local target = tonumber(ARGV[i])
+  local current = redis.call('TTL', KEYS[i])
+  if current > 0 and current < target then
+    redis.call('EXPIRE', KEYS[i], target)
+  end
+end
+return 1
+`)
+
+// recordItemHotKeys 记录整页 feed 条目的访问热度，并为其中的热点条目延长碎片缓存 TTL。
+//
+// WHY 整页批量而非逐条处理：
+//
+//	逐条处理时，每个条目都要先查一次热度（EXISTS）再执行一次 TTL 延长（EVAL），
+//	即每条 2 次串行 Redis 往返。一页 50 条就是上百次往返——
+//	而这段逻辑恰恰挂在 L1 命中路径上，本该是几十纳秒的内存读取被拖成几十毫秒的网络等待，
+//	L1 缓存的意义被完全抵消。
+//	批量化后：热度查询合并为至多 1 次 MGET（本地等级缓存命中时为 0 次），
+//	TTL 延长合并为至多 1 次 EVAL，且整页无热点时直接跳过，不产生任何 Redis 往返。
+func (s *KnowPostFeedService) recordItemHotKeys(ctx context.Context, items []FeedItemResponse) {
+	if s.hotKey == nil || len(items) == 0 {
 		return
 	}
-	hotKeyID := "knowpost:" + itemID
-	s.hotKey.Record(hotKeyID)
 
-	p := s.feedCacheTTLValues()
-	target := s.hotKey.TtlForPublic(ctx, p.extendBase, hotKeyID)
+	hotKeyIDs := make([]string, len(items))
+	for i, item := range items {
+		hotKeyIDs[i] = "knowpost:" + item.ID
+		s.hotKey.Record(hotKeyIDs[i]) // 纯本地计数，无 Redis IO
+	}
 
-	// Lua 脚本原子操作：只有当前 TTL < 目标 TTL 时才延长
-	itemKey := "feed:item:" + itemID
-	extendTTL(ctx, s.redis, itemKey, target)
+	if s.redis == nil {
+		return
+	}
+
+	baseTTL := s.feedCacheTTLValues().extendBase
+	targets := s.hotKey.TtlForPublicBatch(ctx, baseTTL, hotKeyIDs)
+
+	itemKeys := make([]string, 0, len(items))
+	itemTTLs := make([]any, 0, len(items))
+	for i, target := range targets {
+		if target <= baseTTL {
+			continue // 冷键：目标 TTL 不高于基准值，延长是空操作，不值得占一次往返
+		}
+		itemKeys = append(itemKeys, feedItemKey(items[i].ID))
+		itemTTLs = append(itemTTLs, target)
+	}
+	if len(itemKeys) == 0 {
+		return
+	}
+
+	if err := batchExtendFeedItemTTLScript.Run(ctx, s.redis, itemKeys, itemTTLs...).Err(); err != nil {
+		s.logWarn("failed to extend hot feed item TTLs", err)
+	}
+}
+
+// logWarn 在 logger 未注入时静默降级，避免零值 service（单测/装配中途）触发空指针。
+func (s *KnowPostFeedService) logWarn(msg string, err error) {
+	if s.logger == nil {
+		return
+	}
+	s.logger.Warn(msg, zap.Error(err))
 }
 
 // ============================================================================
@@ -899,14 +843,14 @@ func (s *KnowPostFeedService) recordItemHotKey(ctx context.Context, itemID strin
 //   - key: string，缓存键名。
 //   - resp: *FeedPageResponse，需要缓存的整页响应。
 //   - cache: *freecache.Cache，目标缓存实例（公共 Feed 使用 l1Public，"我的 Feed" 使用 l1Mine）。
-func (s *KnowPostFeedService) cacheFeedPage(key string, resp *FeedPageResponse, cache *PrefixCache) {
+func (s *KnowPostFeedService) cacheFeedPage(key string, resp *FeedPageResponse, cache *cache.PrefixCache) {
 	jsonBytes, err := json.Marshal(resp)
 	if err != nil {
 		s.logger.Warn("failed to marshal feed page for cache", zap.String("key", key), zap.Error(err))
 		return
 	}
 	p := s.feedCacheTTLValues()
-	cache.Set([]byte(key), jsonBytes, p.l1PublicTTL)
+	cache.SetOrWarn(s.logger, []byte(key), jsonBytes, p.l1PublicTTL)
 }
 
 // parseFeedPage 将 feed 页的 JSON 缓存数据反序列化为 FeedPageResponse。
@@ -914,47 +858,13 @@ func (s *KnowPostFeedService) parseFeedPage(data []byte) (*FeedPageResponse, err
 	return parseJSON[*FeedPageResponse](data)
 }
 
-// clamp 将一个整数值限制在 [lo, hi] 范围内。
+// clamp 将一个整数值限制在 [lo, hi] 范围内，用于约束分页 size。
 //
-// 功能：用于限制分页 size 参数的取值范围，防止过大或过小的查询。
-//
-// 参数：
-//   - v: int，原始值。
-//   - lo: int，最小值边界。
-//   - hi: int，最大值边界。
-//
-// 返回值：
-//   - int，限制在 [lo, hi] 范围内的值。
-//
-// 边界情况：
-//   - v < lo 返回 lo。
-//   - v > hi 返回 hi。
-//   - lo <= v <= hi 返回 v。
+// 直接复用 Go 1.21 起的内建 min/max。
+// 此前本文件还自定义了一个 `func max(a, b int) int`，它会在整个包内遮蔽同名内建函数——
+// 读者需要先确认包里有没有同名定义才能判断一处 max 调用的语义，这类遮蔽应当避免。
 func clamp(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-// max 返回两个整数中的较大者。
-//
-// 功能：用于确保页码最小值为 1。
-// Go 标准库 math.Max 只支持 float64，这里提供 int 版本以避免类型转换。
-//
-// 参数：
-//   - a: int，第一个值。
-//   - b: int，第二个值。
-//
-// 返回值：int，a 和 b 中较大的值。
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	return min(max(v, lo), hi)
 }
 
 // boolToStr 将布尔值转换为 Redis 易于存储的字符串 "1" 或 "0"。
@@ -1006,7 +916,7 @@ func (s *KnowPostFeedService) currentPublicFeedVersion(ctx context.Context) int6
 //
 // 返回值：int64，当前版本号。若不存在或无效则返回 1。
 func (s *KnowPostFeedService) currentMineFeedVersion(ctx context.Context, userID uint64) int64 {
-	return s.feedVersion(ctx, fmt.Sprintf(mineFeedVersionKey, userID))
+	return s.feedVersion(ctx, mineFeedVersionKey(userID))
 }
 
 // feedVersion 通用的 Feed 版本号读取函数。
@@ -1021,9 +931,100 @@ func (s *KnowPostFeedService) currentMineFeedVersion(ctx context.Context, userID
 //
 // 返回值：int64，当前版本号。默认返回 1。
 func (s *KnowPostFeedService) feedVersion(ctx context.Context, key string) int64 {
-	version, err := s.redis.Get(ctx, key).Int64()
-	if err == nil && version > 0 {
-		return version
+	return s.feedVersions().Get(ctx, key)
+}
+
+// feedVersions 返回 Feed 版本号读取器（带进程内短缓存，无状态可按调用构造）。
+//
+// 公共 Feed 的 L1 整页键编入了版本号：没有本地短缓存时，
+// 每次 L1 命中都要先付一次 Redis GET 才能拼出键——与详情链路当年同款缺陷。
+func (s *KnowPostFeedService) feedVersions() *cache.Versions {
+	var feedCfg *config.KnowPostConfig // 版本短缓存 TTL 与详情共用同一配置项
+	return newFeedVersions(s.redis, s.l1Public, feedCfg)
+}
+
+// ============================================================================
+// 关注流（首页信息流）
+// ============================================================================
+
+// HomeTimelineReader 抽象关注流的帖子 ID 来源，由 fanout 模块实现。
+//
+// 这里只依赖「有序的 postID 列表」这一最小契约，而不引入扩散模块的具体类型：
+// knowpost 不需要知道这些 ID 是推来的还是拉来的，扩散策略的演进不会波及本模块。
+type HomeTimelineReader interface {
+	HomeTimelinePostIDs(ctx context.Context, userID uint64, offset, limit int) (ids []uint64, hasMore bool, err error)
+}
+
+// SetHomeTimelineReader 注入关注流 ID 来源。
+//
+// 采用装配后回注而非构造参数：扩散模块需要 relation 服务，而 relation 的装配
+// 晚于 knowpost，构造期无法拿到。未注入时 GetHomeFeed 返回空列表而非报错。
+func (s *KnowPostFeedService) SetHomeTimelineReader(r HomeTimelineReader) {
+	s.homeTimeline = r
+}
+
+// GetHomeFeed 返回当前用户的**关注流**：所关注作者发布的知文，按发布时间倒序。
+//
+// 与其它两个列表的区别（三者语义互不相同，不可混用）：
+//
+//	GetPublicFeed   全站公开内容      —— 与关注关系无关
+//	GetHomeFeed     我关注的人的内容   —— 本方法
+//	GetMyPublished  我自己发布的内容   —— 个人主页
+//
+// 帖子 ID 由扩散模块给出（推拉结合，见 internal/fanout），
+// 本方法只负责把 ID 批量补齐为完整条目并叠加当前用户状态。
+//
+// 边界：
+//   - 未注入 HomeTimelineReader（扩散未装配）→ 返回空列表，不报错。
+//   - 时间线中的帖子可能已被删除或转为不可见，FindByIDs 会过滤掉，
+//     因此实际返回条数可能少于请求的 size。
+func (s *KnowPostFeedService) GetHomeFeed(ctx context.Context, userID uint64, page, size int) (*FeedPageResponse, error) {
+	p := s.feedCacheTTLValues()
+	safeSize := clamp(size, 1, p.safeSize)
+	safePage := max(page, 1)
+	offset := (safePage - 1) * safeSize
+
+	empty := &FeedPageResponse{Items: []FeedItemResponse{}, Page: safePage, Size: safeSize, HasMore: false}
+	if s.homeTimeline == nil {
+		return empty, nil
 	}
-	return 1
+
+	ids, hasMore, err := s.homeTimeline.HomeTimelinePostIDs(ctx, userID, offset, safeSize)
+	if err != nil {
+		return nil, fmt.Errorf("get home feed: read timeline: %w", err)
+	}
+	if len(ids) == 0 {
+		return empty, nil
+	}
+
+	rows, err := s.repo.FindByIDs(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("get home feed: find by ids: %w", err)
+	}
+	if len(rows) == 0 {
+		return &FeedPageResponse{Items: []FeedItemResponse{}, Page: safePage, Size: safeSize, HasMore: hasMore}, nil
+	}
+
+	// FindByIDs 的排序由 SQL 决定，未必与时间线顺序一致；
+	// 时间线的顺序才是信息流的权威顺序，因此按 ids 重排。
+	rows = reorderRowsByIDs(rows, ids)
+
+	items := s.mapRowsToItems(ctx, rows, &userID, false)
+	shared := &FeedPageResponse{Items: items, Page: safePage, Size: safeSize, HasMore: hasMore}
+	return s.withUserState(ctx, shared, &userID), nil
+}
+
+// reorderRowsByIDs 按给定的 ID 顺序重排数据库行，丢弃不在 ids 中的行。
+func reorderRowsByIDs(rows []KnowPostFeedRow, ids []uint64) []KnowPostFeedRow {
+	byID := make(map[uint64]KnowPostFeedRow, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+	out := make([]KnowPostFeedRow, 0, len(ids))
+	for _, id := range ids {
+		if r, ok := byID[id]; ok {
+			out = append(out, r)
+		}
+	}
+	return out
 }

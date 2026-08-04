@@ -11,9 +11,9 @@ import (
 	"testing"
 
 	"github.com/elastic/go-elasticsearch/v8"
-	"github.com/zhiguang/app/internal/counter"
-	"github.com/zhiguang/app/internal/model"
 	"go.uber.org/zap"
+
+	"github.com/zhiguang/app/internal/counter"
 )
 
 // ---------------------------------------------------------------------------
@@ -43,9 +43,9 @@ func mockESResponse(statusCode int, respBody string) *http.Response {
 // newMockClient 用 mockTransport 创建一个 *elasticsearch.Client。
 func newMockClient(fn func(req *http.Request) (*http.Response, error)) *elasticsearch.Client {
 	c, err := elasticsearch.NewClient(elasticsearch.Config{
-		Transport:                 &mockTransport{roundTrip: fn},
-		EnableCompatibilityMode:   true,
-		DisableMetaHeader:         true,
+		Transport:               &mockTransport{roundTrip: fn},
+		EnableCompatibilityMode: true,
+		DisableMetaHeader:       true,
 	})
 	if err != nil {
 		panic(fmt.Sprintf("newMockClient: %v", err))
@@ -123,7 +123,7 @@ func (s *stubSearchCounter) GetCountsBatch(_ context.Context, _ string, _, _ []s
 	return nil, s.err
 }
 
-func (s *stubSearchCounter) GetLikers(_ context.Context, _ string, _ uint64, _ string, _ uint64, _ int) (*counter.LikersResponse, error) {
+func (s *stubSearchCounter) GetLikers(_ context.Context, _ string, _ uint64, _ string, _ string, _ int) (*counter.LikersResponse, error) {
 	return nil, nil
 }
 func (s *stubSearchCounter) IsLikedAndFaved(_ context.Context, _ uint64, _, _ string) (bool, bool, error) {
@@ -916,7 +916,7 @@ func TestDeleteDocument_NetworkError(t *testing.T) {
 
 func TestSearchResponse_JSONRoundTrip(t *testing.T) {
 	resp := &SearchResponse{
-		Items: []model.FeedItem{
+		Items: []FeedItem{
 			{
 				ID:             "1",
 				Title:          strPtr("t"),
