@@ -1,31 +1,11 @@
-# 知光平台 (ZhiGuang) - Go 重构版
+# 知光平台 (ZhiGuang)
 
-知识获取与分享社区后端服务，从 Java Spring Boot 重构为 Go 语言实现。
-
-## 当前状态
-
-- HTTP 服务使用 Gin，入口是 `cmd/server/main.go`
-- 依赖装配走共享 bootstrap，入口在 `internal/bootstrap/app.go`
-- 本地开发推荐方式：
-  依赖服务走 Docker Compose
-  Go 应用继续本机运行
-- 搜索能力支持全文检索和 completion suggester
-- `knowpost` 变更会通过事务内 outbox + Canal/Kafka 消费链路投递到 Elasticsearch
-- `knowpost` 的缓存回源使用 Redis 分布式锁 + 手写看门狗续约，避免长尾回源时锁提前过期
-- `canal.enabled=true` 时，启动 `Canal -> Kafka(canal-outbox) -> relation/search consumers` 链路
-- `canal.enabled=false` 时，不启动上述 outbox 异步投影；**不会**自动切换 outbox DirectPoll
-- like/fav 走独立 topic `counter-events`（AggregationConsumer + 进程内 dirty repairLoop）
-- 信息流扩散 `internal/fanout`：**推拉结合已闭环**。普通作者走写扩散（推入粉丝收件箱），大 V 走读扩散（读者读取时拉发件箱），首页归并两路。事件复用 `canal-outbox`（不再有独立 `fanout` topic，避免双写丢事件）。详见 [`docs/modules/14`](docs/modules/14-信息流扩散-读扩散写扩散与推拉结合.md)
-- 跨模块流程图与接线核对：[`docs/跨模块流程图.md`](docs/跨模块流程图.md)
-- Kafka 本地环境已调整为 3 broker；`counter-events` 与 `canal-outbox` 主题使用 3 副本并要求 `min.insync.replicas=2`
-- `docker-compose.yml` 已包含本地 Canal 服务，默认会订阅 `zhiguang.outbox`
-- Canal 配置通过自定义镜像内置，`conf/example` 与 `logs` 使用 Docker 命名卷持久化
-- LLM/RAG、OSS 存储在配置不完整时会自动降级为 `503`，不会阻塞服务启动
+知识获取与分享社区后端服务，基于 Go 实现。核心业务包括知文发布、关注关系、点赞收藏、全文搜索与 AI 增强能力。
 
 ## 技术栈
 
-| 组件 | Go 实现 |
-|------|---------|
+| 组件 | 实现 |
+|------|------|
 | HTTP 框架 | Gin |
 | SQL 访问层 | sqlx |
 | 本地缓存 | freecache |
@@ -42,6 +22,8 @@
 
 - `cmd/server`
   - 程序启动入口
+- `cmd/rebuild-likers`
+  - 离线重建点赞人时间序索引的运维 CLI（`-config/-entity-type/-entity-id/-metric`，幂等、`ZAddNX` 不覆盖真实时间戳）
 - `internal/bootstrap`
   - 应用装配
 - `internal/database`
@@ -165,7 +147,7 @@ cp config/config-local.yaml.example config/config-local.yaml
 >
 > 1. **`${...}` 变量不会自动展开**：Go 应用的 `yaml.Unmarshal` **不会**展开 `${DB_PASSWORD:-root123}` 这类 shell 变量。`config/config-docker.yaml` 中的 `${...}` 语法仅供 Docker Compose 的 `environment` 字段使用。**本机运行必须使用 `config/config-local.yaml`**，其中密码直接写明文。
 >
-> 2. **Canal 配置校验**：`canal.enabled=true` 时，配置校验要求 `canal.username` 和 `canal.password` 均非空（见 `pkg/config/config.go:629`）。如果不需要 Canal 异步投影，请将 `canal.enabled` 设为 `false`。
+> 2. **Canal 配置校验**：`canal.enabled=true` 时，配置校验要求 `canal.username` 和 `canal.password` 均非空。如果不需要 Canal 异步投影，请将 `canal.enabled` 设为 `false`。
 >
 > 3. **Elasticsearch 配置**：即使 `canal.enabled=false`，`elasticsearch.uris` 也必须配置（至少一个地址），否则校验失败。搜索查询接口会返回 `503` 但不会阻塞启动。
 
@@ -270,10 +252,6 @@ docker compose build
 | `relationOutboxConsumer` | `canal.enabled=true` | 消费 `canal-outbox` 中关系类事件，投影 Redis ZSet + HIncrBy 用户计数 |
 | `searchOutboxConsumer` | `canal.enabled=true` 且 ES 可用 | 消费 `canal-outbox` 中知文类事件，回查 MySQL + 补计数后写入 ES |
 
-**不存在的独立 Runner**：
-- `CounterFailureWorker`（失败表无周期自动重放；有 `ReplayFailedMessages` 方法但 bootstrap 未挂周期任务）
-- outbox `DirectPoll` / `PollConsumer`（`canal.enabled=false` 时 **不会** 自动启用）
-
 ## API 路由速查表
 
 所有业务路由均挂载在 `/api/v1` 前缀下。全局中间件链（按执行顺序）：
@@ -313,7 +291,7 @@ docker compose build
 | GET | `/api/v1/knowposts/:id` | 知文详情 | 可选登录 |
 | GET | `/api/v1/knowposts/feed/public` | 公共 Feed | 可选登录 |
 | GET | `/api/v1/knowposts/feed/mine` | 我自己发布的内容 | 需登录 |
-| GET | `/api/v1/knowposts/feed/home` | 关注流（我关注的人的内容） | 需登录 |
+| GET | `/api/v1/knowposts/feed/home` | 关注流（游标分页：`cursor` 不透明回传，`next_cursor` 取下一页） | 需登录 |
 
 ### Counter 计数
 
@@ -325,7 +303,7 @@ docker compose build
 | POST | `/api/v1/counter/unfav` | 取消收藏 | 需登录 |
 | GET | `/api/v1/counter/counts` | 获取计数 | 需登录 |
 | GET | `/api/v1/counter/status` | 点赞/收藏状态 | 需登录 |
-| GET | `/api/v1/counter/likers` | 点赞人列表 | 需登录 |
+| GET | `/api/v1/counter/likers` | 点赞人列表（按点赞时间倒序；`cursor` 为不透明复合游标，空为第一页） | 需登录 |
 
 ### Relation 关注关系
 
@@ -336,8 +314,8 @@ docker compose build
 | GET | `/api/v1/relations/status` | 关系状态 | 需登录 |
 | GET | `/api/v1/relations/following` | 关注列表 | 需登录 |
 | GET | `/api/v1/relations/followers` | 粉丝列表 | 需登录 |
-| GET | `/api/v1/relations/following/cursor` | 关注列表（游标） | 需登录 |
-| GET | `/api/v1/relations/followers/cursor` | 粉丝列表（游标） | 需登录 |
+| GET | `/api/v1/relations/following/cursor` | 关注列表（`cursor` 为不透明复合游标，空为第一页） | 需登录 |
+| GET | `/api/v1/relations/followers/cursor` | 粉丝列表（同上，复合游标） | 需登录 |
 
 ### Search 搜索
 
@@ -375,17 +353,6 @@ docker compose build
 | GET | `/metrics` | Prometheus 指标（需配置开启） |
 | GET | `/debug/pprof/...` | pprof 调试（仅 debug 模式） |
 
-## 已修复的本地运行问题
-
-- 需要登录的接口现在可以通过全局可选 JWT 解析拿到 `user_id`
-- LLM/RAG 初始化不再依赖 `elasticsearch.uris[0]` 的裸下标访问
-- 搜索、LLM、OSS 在依赖缺失时改为显式 `503`
-- 搜索索引已补齐 `tag_id` mapping 兼容逻辑，旧索引无需手工删除也能支持标签过滤
-- `knowpost` 搜索同步改为事务内 outbox，并由 Canal/Kafka 消费链路异步写入 Elasticsearch
-- 计数器写操作现在保留 `cnt:*` SDS 快照，计数 delta 通过 `counter-events -> AggregationConsumer -> cnt:*` 异步折叠；SDS 缺失或损坏时仍可从位图重建
-- 扩展业务错误码现在会映射到正确的 HTTP 状态码
-- `db/schema.sql` 的 MySQL 拼写错误已修复，可正常初始化
-
 ## 核心架构说明
 
 ### Canal 异步同步链路
@@ -402,18 +369,16 @@ MySQL binlog -> Canal Server -> Kafka (canal-outbox) -> relation outbox consumer
 - **relation outbox consumer**：消费 `canal-outbox` 中的关系类事件，投影 Redis ZSet，并在消费端 **HIncrBy** 用户 following/follower 展示数（**不经** `counter-events`）
 - **search outbox consumer**：消费 `canal-outbox` 中的 knowpost 类事件，回查 MySQL + 补计数后同步 Elasticsearch
 
-当 `canal.enabled=false` 时，不会启动上述两个消费者与 Canal Bridge，应用仍可正常提供 API 服务（仅丢失异步投影能力；**不会**自动启用 DirectPoll）。
+当 `canal.enabled=false` 时，不会启动上述两个消费者与 Canal Bridge，应用仍可正常提供 API 服务（仅丢失异步投影能力）。
 
-信息流扩散采用**推拉结合**，事件复用 `canal-outbox`（不再有独立的 `fanout` topic）：
+信息流扩散采用**推拉结合**，事件复用 `canal-outbox`：
 
 - 普通作者（粉丝数 < `fanout.celebrity_threshold`）→ **推**：发帖时写入每个粉丝的 `timeline:{fanID}`
 - 大 V（粉丝数 ≥ 阈值）→ **拉**：只写 `authorbox:{authorID}`，由读者在读取时拉取
 - 读首页 = 收件箱 ⊕ 所关注大 V 的发件箱，归并去重后按时间倒序分页
 
 这样写侧扇出被配置阈值封死，读侧成本被「读者关注的大 V 数」封死，两者都不再随用户行为无界增长。
-原设计的独立 `fanout` topic 需要「事务提交 + Kafka 投递」双写，中间崩溃会丢事件；
-复用事务性 outbox 后投递保证与搜索投影一致。完整原理与取舍见
-[`docs/modules/14-信息流扩散`](docs/modules/14-信息流扩散-读扩散写扩散与推拉结合.md)。
+事件与业务写入同事务，投递保证与搜索投影一致。
 
 ### 计数器修复机制
 
@@ -436,16 +401,16 @@ MySQL binlog -> Canal Server -> Kafka (canal-outbox) -> relation outbox consumer
 **异常修复路径**：
 
 - 当 Kafka 发布失败或 flush/commit 失败时，实体被加入 **Dirty Set**，并尽量写入 MySQL `counter_failed_messages`
-- **Repair Loop** 挂在 **AggregationConsumer 同进程**（不是独立 FailureWorker Runner），`repair.Enabled` 时周期扫描 Dirty Set：
+- **Repair Loop** 挂在 **AggregationConsumer 同进程**，`repair.Enabled` 时周期扫描 Dirty Set：
   1. 尝试获取全局 leader 锁 `lock:counter:repair`（避免多实例同时修复）
   2. 对每个 Dirty Member 从位图 BITCOUNT 重建绝对值并覆盖 SDS
-  3. 失败时按策略退避/限流（以 `internal/counter` 与配置为准）
-- 失败表另有 `ReplayFailedMessages` 可对 pending 记录做绝对值重建；**bootstrap 默认未挂周期任务**扫表
+  3. 失败时按策略退避/限流
+- 失败表另有 `ReplayFailedMessages` 可对 pending 记录做绝对值重建
 
 **水位线幂等**：
 
 - Kafka 消费者的每个 partition 通过 Redis 键 `counter:applied-offset:{groupID}:{topic}:{partition}` 记录已应用的 offset
-- 同一批消息内用 Lua 脚本 `APPLY_PARTITION_BATCH_LUA` 原子执行：
+- 同一批消息内用 Lua 脚本 `applyPartitionBatchLua` 原子执行：
   - 跳过 offset <= 已水位线的消息
   - 检测 offset 连续性（不允许空洞）
   - 只有所有校验通过后才写入 cnt:*
@@ -486,7 +451,15 @@ Bloom 检查移到 L1/L2 都未命中之后（命中即证明存在，且扫号�
 
 - TTL 延长统一走 Lua 脚本，语义为**只增不减**（仅当键存在且当前 TTL 小于目标值才 EXPIRE），多实例并发延长不会互相把 TTL 改短。
 - 热度等级缓存（`levels`）**按窗口整体重建**而非累加：每轮 flush 用本轮观测结果整体替换，本轮无流量则清空。这样既让降温的键自动退出热点集合，也使其规模始终受 `max_local_keys` 约束，不会随内容总量无上界增长。
-- 列表场景使用 `TtlForPublicBatch` 批量定级：本地等级缓存未命中的键合并为**一次** MGET，TTL 延长合并为**一次** EVAL，整页无热点时零 Redis 往返。避免逐条 `EXISTS + EVAL` 在 L1 命中路径上产生上百次串行往返。
+- 列表场景使用 `TTLForPublicBatch` 批量定级：本地等级缓存未命中的键合并为**一次** MGET，TTL 延长合并为**一次** EVAL，整页无热点时零 Redis 往返。避免逐条 `EXISTS + EVAL` 在 L1 命中路径上产生上百次串行往返。
+
+### 点赞者列表（`internal/counter/likers.go`）
+
+「谁赞了我」按**点赞时间倒序**返回。点赞真值仍是 Bitmap（O(1) 判定、极省内存），
+但 Bitmap 只能按 userID 枚举——早期列表因此按 userID 排序，是「存储选型反向决定 API 语义」的倒置。
+现在 toggle 的 Lua 原子维护 `likers:{metric}:{type}:{id}` ZSet（score=时间）作为时间序索引；
+索引缺失的历史数据回退位图扫描（该路径顺序退化为 userID 序）。
+游标为不透明复合串（`t:{ts}:{uid}` / 回退路径 `u:{uid}`），客户端原样回传，空为第一页。
 
 ### 限流（`pkg/middleware/ratelimit.go`）
 
@@ -498,27 +471,9 @@ Bloom 检查移到 L1/L2 都未命中之后（命中即证明存在，且扫号�
 - 超限后若 `ban_duration_ms > 0`，该 IP 进入封禁名单 `ratelimit:ban:{ip}`。
 - Redis 故障时 **fail-open**（放行并告警），避免限流组件自身的可用性问题演变成整站不可用。
 
-## 面试版项目细节扩写
+## 系统架构
 
-这一节用于面试前快速讲清楚项目。它不替代 `docs/modules` 下的分模块文档，而是把系统全景、核心链路、数据真值、缓存和异步一致性串起来。
-
-### 1. 项目定位
-
-ZhiGuang 是一个知识内容社区后端，核心业务是让用户发布图文类知识内容，并围绕内容产生互动、关注、搜索和 AI 增强能力。项目从 Java Spring Boot 重构为 Go，重点不是简单改语言，而是把后端拆成更清晰的领域模块：
-
-| 领域 | 解决的问题 | 主要代码 |
-|------|------------|----------|
-| 鉴权 | 注册、登录、令牌刷新、当前用户识别 | `internal/auth` |
-| 知文 | 草稿、内容确认、元数据编辑、发布、详情、Feed | `internal/knowpost` |
-| 计数 | 点赞、收藏、计数快照、点赞人列表 | `internal/counter` |
-| 关系 | 关注、取关、关注列表、粉丝列表、关系状态 | `internal/relation` |
-| Feed 扩散 | 推拉结合：普通作者写扩散 + 大 V 读扩散，首页归并 | `internal/fanout` |
-| 搜索 | 全文检索、标签过滤、自动补全、ES 投影 | `internal/search` |
-| 异步链路 | 事务 outbox、Canal、Kafka、消费者幂等 | `internal/outbox` / `internal/canal` |
-| 存储 | OSS 预签名上传与业务元数据确认 | `internal/storage` |
-| AI | 摘要建议、RAG 查询接口、流式返回 | `internal/llm` |
-
-### 2. 系统整体架构图
+### 整体架构图
 
 ```mermaid
 flowchart TB
@@ -561,9 +516,9 @@ flowchart TB
     V --> N
 ```
 
-面试时可以这样解释：HTTP 主链路只做强相关业务写入，搜索索引、关系缓存、Feed 扩散等派生数据通过 outbox + Canal + Kafka 异步同步。MySQL 保存强一致真值，Redis 和 ES 只做缓存或投影，出了问题可以回源或重建。
+HTTP 主链路只做强相关业务写入，搜索索引、关系缓存、Feed 扩散等派生数据通过 outbox + Canal + Kafka 异步同步。MySQL 保存强一致真值，Redis 和 ES 只做缓存或投影，出了问题可以回源或重建。
 
-### 3. 一次请求的通用生命周期
+### 一次请求的通用生命周期
 
 ```mermaid
 sequenceDiagram
@@ -589,7 +544,7 @@ sequenceDiagram
 
 这个生命周期体现了项目的分层边界：Handler 不写 SQL，Service 做业务编排，Repository 只负责持久化，公共中间件负责横切能力。
 
-### 4. 数据真值和派生数据
+### 数据真值和派生数据
 
 | 数据 | 真值位置 | 派生 / 缓存位置 | 为什么这样分 |
 |------|----------|-----------------|--------------|
@@ -600,11 +555,9 @@ sequenceDiagram
 | 搜索索引 | MySQL 回查生成 | Elasticsearch | ES 只服务检索，不作为业务真值 |
 | 异步事件 | MySQL `outbox` | Kafka topic | 事件和业务写入同事务，消息链路可恢复 |
 
-面试重点：先讲清“谁是真值，谁是投影”，后续再讲缓存、MQ、ES 才不会散。
+### 核心业务链路
 
-### 5. 核心业务链路
-
-#### 5.1 发布知文
+#### 发布知文
 
 ```mermaid
 flowchart TD
@@ -625,7 +578,7 @@ flowchart TD
 
 设计点：内容写库和 outbox 同事务，避免“内容发布成功但搜索永远搜不到”；缓存失效使用版本号和碎片失效，避免多实例本地缓存广播复杂度。
 
-#### 5.2 读取知文详情
+#### 读取知文详情
 
 ```mermaid
 flowchart TD
@@ -650,7 +603,7 @@ flowchart TD
 
 设计点：RedisBloom CF.* 拦恶意扫号且软删 CF.DEL，NULL 缓存兜住误判与模块缺失边界，分布式锁防击穿，liked/faved 用户态数据后置查询，避免把个人状态写入共享缓存。
 
-#### 5.3 点赞 / 收藏
+#### 点赞 / 收藏
 
 ```mermaid
 flowchart TD
@@ -668,7 +621,7 @@ flowchart TD
 
 设计点：Bitmap 保存“谁点过”的状态真值，计数 Hash 是派生快照。即使 Kafka 或聚合失败，也可以从 Bitmap 重新计算绝对值修复。
 
-#### 5.4 关注 / 取关
+#### 关注 / 取关
 
 ```mermaid
 flowchart TD
@@ -685,7 +638,7 @@ flowchart TD
 
 设计点：MySQL 双表是真值，Redis ZSet 是列表读优化。单条关系判断直查库，避免缓存复杂度高于收益。
 
-#### 5.5 搜索投影
+#### 搜索投影
 
 ```mermaid
 flowchart TD
@@ -703,17 +656,3 @@ flowchart TD
 ```
 
 设计点：投影时回查主库，而不是完全相信事件 payload，这样 ES 文档字段可以统一由当前真值生成，避免事件格式演进导致旧字段缺失。
-
-### 6. 面试亮点总结
-
-1. **分层清晰**：`cmd` 启动、`bootstrap` 装配、`server` 路由生命周期、`internal/<domain>` 按领域拆分、`pkg` 放公共能力。
-2. **真值和投影分离**：MySQL / Bitmap 保存真值，Redis / ES / Kafka 消费结果都是可重建派生数据。
-3. **缓存不是简单 set/get**：知文详情使用 RedisBloom CF + NULL + L1 + Redis + DB + 分布式锁 + 热点 TTL 延长。
-4. **异步不是直接双写**：通过事务 outbox 绑定业务写入和事件，再由 Canal/Kafka 驱动下游。
-5. **计数有可恢复设计**：Lua 保证状态翻转原子性，Kafka 水位保证消费幂等，AggregationConsumer 内 dirty repairLoop 从 Bitmap 修复 SDS。
-6. **关系模块承认边界**：双表和 Redis ZSet 是合理建模；用户关注数消费端 HIncrBy；dedupe/排序/深分页/大 V 冷启动仍有演进空间。
-7. **推拉结合扩散**：按粉丝数分流，普通作者推、大 V 拉，读时归并；关注要回填、取关要清理副本（见 `docs/modules/14`）。
-
-### 7. 面试 1 分钟介绍
-
-> 这是一个知识内容社区后端，核心模块包括知文发布、关注关系、点赞收藏计数、搜索和 AI 增强。技术上我重点处理了三类问题：第一是缓存和高并发读，比如知文详情用 RedisBloom 可删除 Cuckoo（CF.*）、空值缓存、L1/L2、多实例版本号和分布式锁；第二是异步一致性，比如知文和关系写入通过事务 outbox 进入 Canal/Kafka 的 `canal-outbox`，再投影到 ES 和关系 ZSet；第三是高频互动计数，点赞状态用 Bitmap 做真值，展示计数用 SDS 快照，失败后走 dirty set + AggregationConsumer 内 repairLoop。信息流扩散是推拉结合：按粉丝数分流，普通作者推入粉丝收件箱、大 V 只写发件箱由读者拉，读首页归并两路——这样写侧扇出和读侧拉取数都被配置封死；关注要回填、取关要清理收件箱副本。整体设计上我会先区分真值和投影，再分别处理性能、幂等和补偿。

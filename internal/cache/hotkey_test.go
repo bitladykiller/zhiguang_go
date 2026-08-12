@@ -287,7 +287,7 @@ func TestGetLevel_FallbackToRedis(t *testing.T) {
 	}
 }
 
-func TestTtlForPublic(t *testing.T) {
+func TestTTLForPublic(t *testing.T) {
 	cfg := defaultHotKeyConfig()
 	rdb, shutdown := startTestRedis(t)
 	defer shutdown()
@@ -297,10 +297,10 @@ func TestTtlForPublic(t *testing.T) {
 	d.levels["mykey"] = LevelMedium
 	d.levelMu.Unlock()
 
-	ttl := d.TtlForPublic(context.Background(), 60, "mykey")
+	ttl := d.TTLForPublic(context.Background(), 60, "mykey")
 	want := 60 + cfg.ExtendMediumSeconds
 	if ttl != want {
-		t.Fatalf("TtlForPublic = %d, want %d", ttl, want)
+		t.Fatalf("TTLForPublic = %d, want %d", ttl, want)
 	}
 }
 
@@ -317,10 +317,10 @@ func TestReadLevelCache_NotFound(t *testing.T) {
 }
 
 // ============================================================================
-// TtlForPublicBatch：批量热度定级
+// TTLForPublicBatch：批量热度定级
 // ============================================================================
 
-func TestTtlForPublicBatch_MixedSources(t *testing.T) {
+func TestTTLForPublicBatch_MixedSources(t *testing.T) {
 	cfg := defaultHotKeyConfig()
 	rdb, shutdown := startTestRedis(t)
 	defer shutdown()
@@ -331,11 +331,11 @@ func TestTtlForPublicBatch_MixedSources(t *testing.T) {
 	d.levelMu.Lock()
 	d.levels["k1"] = LevelHigh
 	d.levelMu.Unlock()
-	if err := rdb.Set(context.Background(), hotkeyActivePrefix+"k2", "1", time.Minute).Err(); err != nil {
+	if err := rdb.Set(context.Background(), hotkeyActivePrefix+"k2", "2", time.Minute).Err(); err != nil {
 		t.Fatalf("seed hot mark: %v", err)
 	}
 
-	got := d.TtlForPublicBatch(context.Background(), 60, []string{"k1", "k2", "k3"})
+	got := d.TTLForPublicBatch(context.Background(), 60, []string{"k1", "k2", "k3"})
 	want := []int{
 		60 + cfg.ExtendHighSeconds,
 		60 + cfg.ExtendMediumSeconds,
@@ -353,13 +353,13 @@ func TestTtlForPublicBatch_MixedSources(t *testing.T) {
 	}
 }
 
-func TestTtlForPublicBatch_EmptyAndAllCached(t *testing.T) {
+func TestTTLForPublicBatch_EmptyAndAllCached(t *testing.T) {
 	cfg := defaultHotKeyConfig()
 	rdb, shutdown := startTestRedis(t)
 	defer shutdown()
 
 	d := NewHotKeyDetector(cfg, rdb, nil)
-	if got := d.TtlForPublicBatch(context.Background(), 60, nil); len(got) != 0 {
+	if got := d.TTLForPublicBatch(context.Background(), 60, nil); len(got) != 0 {
 		t.Fatalf("empty keys should yield empty result, got %v", got)
 	}
 
@@ -368,27 +368,27 @@ func TestTtlForPublicBatch_EmptyAndAllCached(t *testing.T) {
 	d.levels["b"] = LevelLow
 	d.levelMu.Unlock()
 
-	got := d.TtlForPublicBatch(context.Background(), 30, []string{"a", "b"})
+	got := d.TTLForPublicBatch(context.Background(), 30, []string{"a", "b"})
 	if got[0] != 30 || got[1] != 30+cfg.ExtendLowSeconds {
-		t.Fatalf("TtlForPublicBatch = %v", got)
+		t.Fatalf("TTLForPublicBatch = %v", got)
 	}
 }
 
-// TestTtlForPublicBatch_MatchesTtlForPublic 保证批量与单键版本定级结果一致。
-func TestTtlForPublicBatch_MatchesTtlForPublic(t *testing.T) {
+// TestTTLForPublicBatch_MatchesTTLForPublic 保证批量与单键版本定级结果一致。
+func TestTTLForPublicBatch_MatchesTTLForPublic(t *testing.T) {
 	cfg := defaultHotKeyConfig()
 	rdb, shutdown := startTestRedis(t)
 	defer shutdown()
 
 	d := NewHotKeyDetector(cfg, rdb, nil)
 	keys := []string{"x", "y", "z"}
-	if err := rdb.Set(context.Background(), hotkeyActivePrefix+"y", "1", time.Minute).Err(); err != nil {
+	if err := rdb.Set(context.Background(), hotkeyActivePrefix+"y", "2", time.Minute).Err(); err != nil {
 		t.Fatalf("seed hot mark: %v", err)
 	}
 
-	batch := d.TtlForPublicBatch(context.Background(), 45, keys)
+	batch := d.TTLForPublicBatch(context.Background(), 45, keys)
 	for i, k := range keys {
-		if single := d.TtlForPublic(context.Background(), 45, k); single != batch[i] {
+		if single := d.TTLForPublic(context.Background(), 45, k); single != batch[i] {
 			t.Errorf("key %q: batch=%d single=%d", k, batch[i], single)
 		}
 	}
@@ -456,7 +456,7 @@ func TestGetLevel_RespectsMaxKeys(t *testing.T) {
 	d.levels["occupied"] = LevelLow
 	d.levelMu.Unlock()
 
-	if err := rdb.Set(context.Background(), hotkeyActivePrefix+"newcomer", "1", time.Minute).Err(); err != nil {
+	if err := rdb.Set(context.Background(), hotkeyActivePrefix+"newcomer", "2", time.Minute).Err(); err != nil {
 		t.Fatalf("seed hot mark: %v", err)
 	}
 
@@ -629,5 +629,39 @@ func TestRunUntilDone_FinalFlushPersistsLastWindow(t *testing.T) {
 	}
 	if n == 0 {
 		t.Error("final flush should have persisted the last window's counts")
+	}
+}
+
+// TestMarkStoresLevel_RemoteReadsExactLevel 验证跨实例热度等级无损。
+//
+// 旧实现的标记值恒为 "1"，远端实例只能一律按 Medium 回退——High 键被降档。
+// 现在标记存等级本身，远端读到什么等级就是什么等级；"1" 仍兼容为 Medium。
+func TestMarkStoresLevel_RemoteReadsExactLevel(t *testing.T) {
+	cfg := defaultHotKeyConfig()
+	rdb, shutdown := startTestRedis(t)
+	defer shutdown()
+
+	// 实例 A：制造一个 HIGH 键并 flush
+	a := NewHotKeyDetector(cfg, rdb, nil)
+	for i := 0; i < cfg.LevelHigh+5; i++ {
+		a.Record("hotK")
+	}
+	a.flushOnce(context.Background())
+
+	// 实例 B：本地无等级，回退 Redis 标记应还原 High
+	b := NewHotKeyDetector(cfg, rdb, nil)
+	if lvl := b.getLevel(context.Background(), "hotK"); lvl != LevelHigh {
+		t.Fatalf("remote level = %v, want LevelHigh (mark must carry the level)", lvl)
+	}
+
+	// 历史 "1" 标记按新格式解读为 Low（保守方向；旧标记最多存活一个 markTTL）
+	rdb.Set(context.Background(), hotkeyActivePrefix+"legacy", "1", time.Minute)
+	if lvl := b.getLevel(context.Background(), "legacy"); lvl != LevelLow {
+		t.Fatalf("legacy mark level = %v, want LevelLow", lvl)
+	}
+	// 非法值回退 Medium
+	rdb.Set(context.Background(), hotkeyActivePrefix+"junk", "xx", time.Minute)
+	if lvl := b.getLevel(context.Background(), "junk"); lvl != LevelMedium {
+		t.Fatalf("junk mark level = %v, want LevelMedium", lvl)
 	}
 }

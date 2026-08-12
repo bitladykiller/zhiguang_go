@@ -1,4 +1,4 @@
-// Package cache 提供热点键识别（HotKeyDetector）能力。
+// 本文件：热点键识别（HotKeyDetector）。
 //
 // HotKeyDetector：使用本地 map + Redis Hash 实现跨实例滑动窗口热点检测。
 // 每次缓存访问仅递增本地计数（零 Redis IO），每 6 秒批量 flush 到 Redis Hash 完成跨实例聚合。
@@ -16,10 +16,12 @@
 //
 //	如果每次 Record() 都 HINCRBY，QPS 高时 Redis 压力大（写放大）。
 //	本地 map 先聚合，每 6 秒一次批量 flush，Redis 写入量降低数个数量级。
+
 package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -299,7 +301,9 @@ func (d *HotKeyDetector) flushOnce(ctx context.Context) {
 			level := d.calcLevel(total)
 			newLevels[cacheKey] = level
 			if level >= LevelLow {
-				pipeMark.Set(ctx, hotkeyActivePrefix+cacheKey, "1", d.markTTL)
+				// 标记值存**等级本身**而非 "1"：远端实例回退读取时能还原真实等级。
+				// 旧实现只存 "1"，其他实例一律按 Medium 处理——High 键的信息被白白丢弃。
+				pipeMark.Set(ctx, hotkeyActivePrefix+cacheKey, strconv.Itoa(int(level)), d.markTTL)
 			}
 		}
 		if _, err := pipeMark.Exec(ctx); err != nil {
@@ -419,17 +423,17 @@ func (d *HotKeyDetector) calcLevel(total int64) HotKeyLevel {
 	}
 }
 
-// TtlForPublic 返回公共缓存键根据热度调整后的 TTL。
-func (d *HotKeyDetector) TtlForPublic(ctx context.Context, baseTTL int, key string) int {
+// TTLForPublic 返回公共缓存键根据热度调整后的 TTL。
+func (d *HotKeyDetector) TTLForPublic(ctx context.Context, baseTTL int, key string) int {
 	return d.ttlForLevel(baseTTL, d.getLevel(ctx, key))
 }
 
-// TtlForPublicBatch 批量返回一组键按热度调整后的 TTL，返回值下标与 keys 一一对应。
+// TTLForPublicBatch 批量返回一组键按热度调整后的 TTL，返回值下标与 keys 一一对应。
 //
-// 与逐个调用 TtlForPublic 的区别在于 Redis 访问次数：
+// 与逐个调用 TTLForPublic 的区别在于 Redis 访问次数：
 // 本地等级缓存未命中的键会被合并成**一次** MGET，而不是每个键一次 EXISTS。
 // 列表类场景（一页 Feed 几十个条目）由此把 N 次串行往返压缩为至多 1 次。
-func (d *HotKeyDetector) TtlForPublicBatch(ctx context.Context, baseTTL int, keys []string) []int {
+func (d *HotKeyDetector) TTLForPublicBatch(ctx context.Context, baseTTL int, keys []string) []int {
 	ttls := make([]int, len(keys))
 	if len(keys) == 0 {
 		return ttls
@@ -469,9 +473,11 @@ func (d *HotKeyDetector) TtlForPublicBatch(ctx context.Context, baseTTL int, key
 		if n >= len(marks) || marks[n] == nil {
 			continue
 		}
-		ttls[i] = d.ttlForLevel(baseTTL, LevelMedium)
+		markStr, _ := marks[n].(string)
+		level := parseMarkLevel(markStr)
+		ttls[i] = d.ttlForLevel(baseTTL, level)
 		if len(d.levels) < d.maxKeys {
-			d.levels[keys[i]] = LevelMedium
+			d.levels[keys[i]] = level
 		}
 	}
 	d.levelMu.Unlock()
@@ -485,24 +491,36 @@ func (d *HotKeyDetector) getLevel(ctx context.Context, key string) HotKeyLevel {
 		return level
 	}
 
-	exists, err := d.redis.Exists(ctx, hotkeyActivePrefix+key).Result()
+	val, err := d.redis.Get(ctx, hotkeyActivePrefix+key).Result()
 	if err != nil {
-		d.logger.Warn("hotkey: redis Exists failed", zap.String("key", key), zap.Error(err))
+		if !errors.Is(err, redis.Nil) {
+			d.logger.Warn("hotkey: redis Get failed", zap.String("key", key), zap.Error(err))
+		}
 		return LevelCold
 	}
-	if exists > 0 {
-		// 写回本地缓存，避免下次再查 Redis。
-		// 上限保护：levels 每轮 flush 会被整体替换（见 replaceLevels），
-		// 这里再加一道闸，防止两轮之间被大量陌生键灌爆。
-		d.levelMu.Lock()
-		if len(d.levels) < d.maxKeys {
-			d.levels[key] = LevelMedium
-		}
-		d.levelMu.Unlock()
+	level := parseMarkLevel(val)
+
+	// 写回本地缓存，避免下次再查 Redis。
+	// 上限保护：levels 每轮 flush 会被整体替换（见 replaceLevels），
+	// 这里再加一道闸，防止两轮之间被大量陌生键灌爆。
+	d.levelMu.Lock()
+	if len(d.levels) < d.maxKeys {
+		d.levels[key] = level
+	}
+	d.levelMu.Unlock()
+	return level
+}
+
+// parseMarkLevel 解析 hotkey:active 标记值（值即等级整数）。
+//
+// 非法值回退 Medium。历史格式恰好是常量 "1"，会被解读为 Low——
+// 方向保守（延长得更少），且旧标记最多存活一个 markTTL（默认 60s），无迁移成本。
+func parseMarkLevel(val string) HotKeyLevel {
+	n, err := strconv.Atoi(val)
+	if err != nil || n < int(LevelLow) || n > int(LevelHigh) {
 		return LevelMedium
 	}
-
-	return LevelCold
+	return HotKeyLevel(n)
 }
 
 // readLevelCache 从本地 levels 映射中读取热度等级。
