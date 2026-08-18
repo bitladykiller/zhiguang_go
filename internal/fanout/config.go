@@ -31,11 +31,13 @@ type Config struct {
 
 	// TimelineTTL 是收件箱的过期时间。长期不活跃用户的收件箱会自然回收，
 	// 其再次访问时由拉路 + 关注回填重建。
+	// 反向索引 inbox_ref 的 TTL 与此对齐，避免索引比收件箱活得更久却无意义。
 	TimelineTTL time.Duration
 
 	// AuthorBoxMaxItems 是发件箱保留的最大条数。
 	//
 	// 它决定了「拉」能覆盖的历史深度：读者最多能从一个大 V 处拉到这么多条。
+	// 同时也是取关时从发件箱取出的清理清单上限。
 	AuthorBoxMaxItems int
 
 	// AuthorBoxTTL 是发件箱的过期时间。
@@ -52,20 +54,26 @@ type Config struct {
 	// 关注了极多大 V 的用户会让归并成本上升，这里设一个上限保证读延迟可控。
 	// 超出部分按关注时间倒序截断。
 	MaxPullAuthors int
+
+	// InboxRefCleanupBatchSize 是删帖时按反向索引清理收件箱的单批粉丝数。
+	//
+	// 使用 SSCAN + pipeline ZREM，避免一次 SMEMBERS 拉爆内存或单次 pipeline 过大。
+	InboxRefCleanupBatchSize int
 }
 
 // DefaultConfig 返回一组适用于中小规模社区的默认参数。
 func DefaultConfig() Config {
 	return Config{
-		CelebrityThreshold:  5000,
-		FanoutBatchSize:     500,
-		FanoutMaxFans:       100000,
-		TimelineMaxItems:    1000,
-		TimelineTTL:         7 * 24 * time.Hour,
-		AuthorBoxMaxItems:   200,
-		AuthorBoxTTL:        30 * 24 * time.Hour,
-		FollowBackfillLimit: 20,
-		MaxPullAuthors:      200,
+		CelebrityThreshold:       5000,
+		FanoutBatchSize:          500,
+		FanoutMaxFans:            100000,
+		TimelineMaxItems:         1000,
+		TimelineTTL:              7 * 24 * time.Hour,
+		AuthorBoxMaxItems:        200,
+		AuthorBoxTTL:             30 * 24 * time.Hour,
+		FollowBackfillLimit:      20,
+		MaxPullAuthors:           200,
+		InboxRefCleanupBatchSize: 500,
 	}
 }
 
@@ -98,6 +106,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxPullAuthors <= 0 {
 		c.MaxPullAuthors = d.MaxPullAuthors
+	}
+	if c.InboxRefCleanupBatchSize <= 0 {
+		c.InboxRefCleanupBatchSize = d.InboxRefCleanupBatchSize
 	}
 	return c
 }

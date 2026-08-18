@@ -158,3 +158,4 @@ fanout:
   author_box_ttl_hours: 720   # 发件箱过期时间（30 天）
   follow_backfill_limit: 20   # 关注时从对方发件箱回填的条数，0 表示不回填
   max_pull_authors: 200       # 读路径单次最多拉取的大 V 数量
+  inbox_ref_cleanup_batch_size: 500  # 删帖按 inbox_ref 分批清收件箱的单批粉丝数

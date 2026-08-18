@@ -126,6 +126,21 @@ func TestFanoutPost_NormalAuthorPushesToFollowers(t *testing.T) {
 	if err != nil || len(box) != 1 || box[0] != "42" {
 		t.Errorf("author box = %v (err=%v), want [42]", box, err)
 	}
+
+	// 写扩散必须维护 inbox_ref，供删帖按帖清收件箱。
+	ref, err := srv.SMembers(inboxRefKey(42))
+	if err != nil {
+		t.Fatalf("inbox_ref: %v", err)
+	}
+	if len(ref) != 2 {
+		t.Fatalf("inbox_ref = %v, want both fans", ref)
+	}
+	wantFans := map[string]bool{"1001": true, "1002": true}
+	for _, m := range ref {
+		if !wantFans[m] {
+			t.Errorf("unexpected inbox_ref member %q", m)
+		}
+	}
 }
 
 // TestFanoutPost_CelebritySkipsPush 验证大 V 不做写扩散，只写发件箱。
@@ -447,6 +462,13 @@ func TestOnFollow_BackfillsRecentPosts(t *testing.T) {
 	if len(members) != 2 {
 		t.Errorf("timeline = %v, want the author's recent posts backfilled", members)
 	}
+	// 回填也要进 inbox_ref，否则删帖扫不到回填副本。
+	for _, post := range []uint64{1, 2} {
+		ok, err := srv.SIsMember(inboxRefKey(post), "100")
+		if err != nil || !ok {
+			t.Errorf("inbox_ref:%d missing backfilled follower 100 (ok=%v err=%v)", post, ok, err)
+		}
+	}
 }
 
 // TestOnFollow_SkipsCelebrity 验证关注大 V 不做回填（读者会走拉路）。
@@ -469,6 +491,7 @@ func TestOnFollow_SkipsCelebrity(t *testing.T) {
 //
 // 写扩散把帖子复制进了收件箱，取关不会让副本自动消失——
 // 不清理的话用户会持续看到已取关作者的内容。
+// 清单来自 authorbox（作者近期 postID），不是 inbox_ref（那是删帖用的帖→粉丝）。
 func TestOnUnfollow_RemovesAuthorPosts(t *testing.T) {
 	srv, rdb := newTestRedis(t)
 	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{known: false}, zap.NewNop(), testConfig())
@@ -480,6 +503,9 @@ func TestOnUnfollow_RemovesAuthorPosts(t *testing.T) {
 	srv.ZAdd(timelineKey(follower), 3000, "9")
 	srv.ZAdd(authorBoxKey(author), 1000, "1")
 	srv.ZAdd(authorBoxKey(author), 2000, "2")
+	// 模拟写扩散时维护的反向索引
+	srv.SAdd(inboxRefKey(1), "100", "999")
+	srv.SAdd(inboxRefKey(2), "100")
 
 	if err := svc.OnUnfollow(context.Background(), follower, author); err != nil {
 		t.Fatalf("OnUnfollow: %v", err)
@@ -488,6 +514,40 @@ func TestOnUnfollow_RemovesAuthorPosts(t *testing.T) {
 	members, _ := srv.ZMembers(timelineKey(follower))
 	if len(members) != 1 || members[0] != "9" {
 		t.Errorf("timeline = %v, want only the unrelated post 9 to remain", members)
+	}
+	// 取关应把该粉丝从 inbox_ref 摘掉，其它粉丝保留
+	if ok, _ := srv.SIsMember(inboxRefKey(1), "100"); ok {
+		t.Error("follower should be removed from inbox_ref:1 after unfollow")
+	}
+	if ok, _ := srv.SIsMember(inboxRefKey(1), "999"); !ok {
+		t.Error("other followers must stay in inbox_ref after one user unfollows")
+	}
+	if ok, _ := srv.SIsMember(inboxRefKey(2), "100"); ok {
+		t.Error("follower should be removed from inbox_ref:2 after unfollow")
+	}
+}
+
+// TestOnUnfollow_EmptyAuthorBoxIsNoop 验证作者发件箱为空时取关清理直接返回。
+func TestOnUnfollow_EmptyAuthorBoxIsNoop(t *testing.T) {
+	srv, rdb := newTestRedis(t)
+	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{known: false}, zap.NewNop(), testConfig())
+
+	const follower, author = uint64(100), uint64(200)
+	srv.ZAdd(timelineKey(follower), 1000, "9")
+	if err := svc.OnUnfollow(context.Background(), follower, author); err != nil {
+		t.Fatalf("OnUnfollow: %v", err)
+	}
+	members, _ := srv.ZMembers(timelineKey(follower))
+	if len(members) != 1 || members[0] != "9" {
+		t.Errorf("timeline = %v, want untouched [9]", members)
+	}
+}
+
+// TestOnUnfollow_NilServiceSafe 验证未初始化服务上取关安全。
+func TestOnUnfollow_NilServiceSafe(t *testing.T) {
+	var svc *Service
+	if err := svc.OnUnfollow(context.Background(), 1, 2); err != nil {
+		t.Fatalf("nil service OnUnfollow: %v", err)
 	}
 }
 
@@ -605,13 +665,20 @@ func TestHandleRow_MissingPublishedAtIsSkipped(t *testing.T) {
 	}
 }
 
-// TestRemovePost 验证删除知文时清理发件箱。
+// TestRemovePost 验证删除知文时清理发件箱，并按 inbox_ref 清各粉丝收件箱。
 func TestRemovePost(t *testing.T) {
 	srv, rdb := newTestRedis(t)
 	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{known: false}, zap.NewNop(), testConfig())
 
 	srv.ZAdd(authorBoxKey(7), 1000, "42")
 	srv.ZAdd(authorBoxKey(7), 2000, "43")
+	// 帖 42 曾推给 1001/1002；帖 43 只在 1001
+	srv.ZAdd(timelineKey(1001), 1000, "42")
+	srv.ZAdd(timelineKey(1001), 2000, "43")
+	srv.ZAdd(timelineKey(1002), 1000, "42")
+	srv.ZAdd(timelineKey(1002), 3000, "99") // 无关帖
+	srv.SAdd(inboxRefKey(42), "1001", "1002")
+	srv.SAdd(inboxRefKey(43), "1001")
 
 	if err := svc.RemovePost(context.Background(), 7, 42); err != nil {
 		t.Fatalf("RemovePost: %v", err)
@@ -619,6 +686,151 @@ func TestRemovePost(t *testing.T) {
 	members, _ := srv.ZMembers(authorBoxKey(7))
 	if len(members) != 1 || members[0] != "43" {
 		t.Errorf("author box = %v, want only [43]", members)
+	}
+	// 各粉丝收件箱去掉 42，保留其它
+	if m, _ := srv.ZMembers(timelineKey(1001)); len(m) != 1 || m[0] != "43" {
+		t.Errorf("fan 1001 timeline = %v, want [43]", m)
+	}
+	if m, _ := srv.ZMembers(timelineKey(1002)); len(m) != 1 || m[0] != "99" {
+		t.Errorf("fan 1002 timeline = %v, want [99]", m)
+	}
+	if srv.Exists(inboxRefKey(42)) {
+		t.Error("inbox_ref:42 should be deleted after RemovePost")
+	}
+	if !srv.Exists(inboxRefKey(43)) {
+		t.Error("inbox_ref:43 must remain")
+	}
+}
+
+// TestRemovePost_NoInboxRefOnlyCleansAuthorBox 验证无反向索引时删帖仍清发件箱（大 V / 历史数据）。
+func TestRemovePost_NoInboxRefOnlyCleansAuthorBox(t *testing.T) {
+	srv, rdb := newTestRedis(t)
+	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{known: false}, zap.NewNop(), testConfig())
+
+	srv.ZAdd(authorBoxKey(7), 1000, "42")
+	if err := svc.RemovePost(context.Background(), 7, 42); err != nil {
+		t.Fatalf("RemovePost: %v", err)
+	}
+	if members, _ := srv.ZMembers(authorBoxKey(7)); len(members) != 0 {
+		t.Errorf("author box = %v, want empty", members)
+	}
+}
+
+// TestRemovePost_StaleInboxRefIsHarmless 验证 inbox_ref 假阳性（timeline 已裁掉该帖）时 ZREM 无害。
+func TestRemovePost_StaleInboxRefIsHarmless(t *testing.T) {
+	srv, rdb := newTestRedis(t)
+	cfg := testConfig()
+	cfg.InboxRefCleanupBatchSize = 2
+	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{known: false}, zap.NewNop(), cfg)
+
+	srv.ZAdd(authorBoxKey(7), 1000, "42")
+	// ref 里有人，但 timeline 已无此帖；夹带非法 member 应跳过不阻断
+	srv.SAdd(inboxRefKey(42), "1001", "1002", "1003", "not-a-uid")
+	srv.ZAdd(timelineKey(1001), 2000, "99")
+
+	if err := svc.RemovePost(context.Background(), 7, 42); err != nil {
+		t.Fatalf("RemovePost: %v", err)
+	}
+	if m, _ := srv.ZMembers(timelineKey(1001)); len(m) != 1 || m[0] != "99" {
+		t.Errorf("timeline = %v, want [99] untouched", m)
+	}
+	if srv.Exists(inboxRefKey(42)) {
+		t.Error("stale inbox_ref should still be deleted")
+	}
+}
+
+// TestRemovePost_CleansValidMembersDespiteGarbage 验证脏 member 跳过后合法粉丝仍被清理。
+func TestRemovePost_CleansValidMembersDespiteGarbage(t *testing.T) {
+	srv, rdb := newTestRedis(t)
+	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{known: false}, zap.NewNop(), testConfig())
+
+	srv.ZAdd(authorBoxKey(7), 1000, "42")
+	srv.ZAdd(timelineKey(1001), 1000, "42")
+	srv.SAdd(inboxRefKey(42), "bad", "1001")
+
+	if err := svc.RemovePost(context.Background(), 7, 42); err != nil {
+		t.Fatalf("RemovePost: %v", err)
+	}
+	if m, _ := srv.ZMembers(timelineKey(1001)); len(m) != 0 {
+		t.Errorf("timeline = %v, want empty", m)
+	}
+}
+
+// TestRemovePost_NilServiceSafe 验证未初始化服务上删帖安全。
+func TestRemovePost_NilServiceSafe(t *testing.T) {
+	var svc *Service
+	if err := svc.RemovePost(context.Background(), 1, 2); err != nil {
+		t.Fatalf("nil service RemovePost: %v", err)
+	}
+}
+
+// TestFanoutThenRemovePost_EndToEnd 验证推送 → 删帖全链路：收件箱与索引一并清空。
+func TestFanoutThenRemovePost_EndToEnd(t *testing.T) {
+	srv, rdb := newTestRedis(t)
+	// 粉丝数须低于 CelebrityThreshold（testConfig=3），否则整帖走拉、不建 inbox_ref。
+	fans := []uint64{1001, 1002}
+	svc := NewService(rdb, &stubFollowers{fans: fans},
+		&stubFollowerCount{counts: map[uint64]int64{7: 2}, known: true}, zap.NewNop(), testConfig())
+
+	event := &model.FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
+	if err := svc.FanoutPost(context.Background(), event); err != nil {
+		t.Fatalf("FanoutPost: %v", err)
+	}
+	if !srv.Exists(inboxRefKey(42)) {
+		t.Fatal("inbox_ref must exist after fanout")
+	}
+	if err := svc.RemovePost(context.Background(), 7, 42); err != nil {
+		t.Fatalf("RemovePost: %v", err)
+	}
+	for _, fan := range fans {
+		if srv.Exists(timelineKey(fan)) {
+			// 可能 key 仍在但为空；ZSet 空通常被删，兼容两种
+			if m, _ := srv.ZMembers(timelineKey(fan)); len(m) != 0 {
+				t.Errorf("fan %d timeline = %v, want empty after delete", fan, m)
+			}
+		}
+	}
+	if srv.Exists(authorBoxKey(7)) {
+		if m, _ := srv.ZMembers(authorBoxKey(7)); len(m) != 0 {
+			t.Errorf("author box = %v, want empty", m)
+		}
+	}
+	if srv.Exists(inboxRefKey(42)) {
+		t.Error("inbox_ref must be gone after RemovePost")
+	}
+}
+
+// TestOnFollow_ZeroBackfillLimit 验证 FollowBackfillLimit=0 时不回填。
+func TestOnFollow_ZeroBackfillLimit(t *testing.T) {
+	srv, rdb := newTestRedis(t)
+	cfg := testConfig()
+	cfg.FollowBackfillLimit = 0
+	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{counts: map[uint64]int64{200: 1}, known: true}, zap.NewNop(), cfg)
+
+	srv.ZAdd(authorBoxKey(200), 1000, "1")
+	if err := svc.OnFollow(context.Background(), 100, 200); err != nil {
+		t.Fatalf("OnFollow: %v", err)
+	}
+	if srv.Exists(timelineKey(100)) {
+		t.Error("backfill disabled: timeline should stay empty")
+	}
+}
+
+// TestKeys_InboxRefFormat 锁定反向索引键格式，防止与其它模块撞键。
+func TestKeys_InboxRefFormat(t *testing.T) {
+	if got := inboxRefKey(42); got != "inbox_ref:42" {
+		t.Fatalf("inboxRefKey(42) = %q", got)
+	}
+	if got := inboxRefKeyFromMember("99"); got != "inbox_ref:99" {
+		t.Fatalf("inboxRefKeyFromMember = %q", got)
+	}
+}
+
+// TestConfig_InboxRefBatchDefault 验证清理批次默认值。
+func TestConfig_InboxRefBatchDefault(t *testing.T) {
+	cfg := Config{}.withDefaults()
+	if cfg.InboxRefCleanupBatchSize != 500 {
+		t.Fatalf("default batch = %d, want 500", cfg.InboxRefCleanupBatchSize)
 	}
 }
 
@@ -665,6 +877,8 @@ func TestHandleRow_DeleteCleansAuthorBox(t *testing.T) {
 	srv, h := newHandlerFixture(t)
 	srv.ZAdd(authorBoxKey(7), 1000, "42")
 	srv.ZAdd(authorBoxKey(7), 2000, "43")
+	srv.ZAdd(timelineKey(1001), 1000, "42")
+	srv.SAdd(inboxRefKey(42), "1001")
 
 	row := outbox.Row{
 		Type:    knowPostDeletedType,
@@ -676,6 +890,12 @@ func TestHandleRow_DeleteCleansAuthorBox(t *testing.T) {
 	members, _ := srv.ZMembers(authorBoxKey(7))
 	if len(members) != 1 || members[0] != "43" {
 		t.Fatalf("author box = %v, want only [43] after delete", members)
+	}
+	if m, _ := srv.ZMembers(timelineKey(1001)); len(m) != 0 {
+		t.Fatalf("timeline = %v, want empty after delete via inbox_ref", m)
+	}
+	if srv.Exists(inboxRefKey(42)) {
+		t.Fatal("inbox_ref should be deleted by HandleRow delete path")
 	}
 }
 

@@ -883,7 +883,7 @@ flowchart TD
   5. 成功路径：`invalidateCaches`（双方列表 L1+ZSet）→ `notifyFanoutFollow`（收件箱回填，失败仅 Warn——体验优化非正确性）→ 审计。
 
 #### `Unfollow(ctx, from, to) (bool, error)`
-- **逐步**：事务内 `CancelFollowing`（affected==0 → `errNothingToCancel` → (false,nil) 幂等）+ `CancelFollower`（affected==0 仅 Warn 记不一致）+ `FollowCanceled` 事件 → 失效缓存 → `notifyFanoutUnfollow`（清收件箱副本；失败 Warn **需监控**：用户会继续看到已取关作者）→ 审计。
+- **逐步**：事务内 `CancelFollowing`（affected==0 → `errNothingToCancel` → (false,nil) 幂等）+ `CancelFollower`（affected==0 仅 Warn 记不一致）+ `FollowCanceled` 事件 → 失效缓存 → `notifyFanoutUnfollow`（`OnUnfollow`：以 authorbox 为清单 ZREM 粉丝 timeline，并 SREM 各帖 inbox_ref；失败 Warn **需监控**：用户会继续看到已取关作者）→ 审计。删帖清收件箱走 fanout 的 `inbox_ref` 反向索引，见模块 14 §8.2.1。
 
 #### `notifyFanoutFollow / notifyFanoutUnfollow`
 - hooks 为 nil（扩散未装配）静默返回；错误只 Warn 不上抛——关注/取关本体的成功不被扩散侧故障绑架。

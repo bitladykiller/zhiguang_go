@@ -3,6 +3,7 @@ package fanout
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"go.uber.org/zap"
 )
@@ -15,10 +16,12 @@ import (
 //	因此在对方发下一条帖之前，关注者的信息流里看不到任何该作者的内容。
 //	对于发帖不频繁的作者，这个空窗可能长达数天——用户会认为「关注没生效」。
 //
-// 成本有界：一次 ZRANGE（最多 FollowBackfillLimit 条）+ 一次 ZADD，与粉丝数无关。
+// 成本有界：一次 ZRANGE（最多 FollowBackfillLimit 条）+ pipeline 写入，与粉丝数无关。
 //
 // 大 V 无需回填：读者会通过拉路直接读到对方发件箱的全部近期内容，
 // 回填反而会在收件箱里留下重复条目（虽然归并时会去重，但白占空间）。
+//
+// 回填同样维护 inbox_ref：这些 post 也进入了关注者收件箱，删帖时要能扫到。
 func (s *Service) OnFollow(ctx context.Context, followerID, authorID uint64) error {
 	if s == nil || s.redisClient == nil || s.cfg.FollowBackfillLimit <= 0 {
 		return nil
@@ -38,11 +41,21 @@ func (s *Service) OnFollow(ctx context.Context, followerID, authorID uint64) err
 		return nil
 	}
 
+	followerMember := strconv.FormatUint(followerID, 10)
 	key := timelineKey(followerID)
 	pipe := s.redisClient.Pipeline()
 	pipe.ZAdd(ctx, key, items...)
 	pipe.ZRemRangeByRank(ctx, key, 0, int64(-s.cfg.TimelineMaxItems-1))
 	pipe.Expire(ctx, key, s.cfg.TimelineTTL)
+	for _, z := range items {
+		postMember, ok := z.Member.(string)
+		if !ok || postMember == "" {
+			continue
+		}
+		refKey := inboxRefKeyFromMember(postMember)
+		pipe.SAdd(ctx, refKey, followerMember)
+		pipe.Expire(ctx, refKey, s.cfg.TimelineTTL)
+	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("fanout: backfill timeline: %w", err)
 	}
@@ -63,38 +76,20 @@ func (s *Service) OnFollow(ctx context.Context, followerID, authorID uint64) err
 //	若不清理，用户取关后仍会在信息流里持续看到对方的历史内容——
 //	这是纯写扩散方案最容易被忽略、也最容易被用户投诉的一环。
 //
-// 实现方式：从作者发件箱取出其近期帖子 ID，批量 ZREM 出收件箱。
-// 这也是「发件箱对所有作者都写」的另一个理由——它是这里唯一可用的清理依据。
+// 实现方式：从作者发件箱取出其近期帖子 ID，批量 ZREM 出收件箱，
+// 并 SREM 各帖 inbox_ref 中的该粉丝（与删帖反向索引保持一致）。
+// 这也是「发件箱对所有作者都写」的另一个理由——它是取关时的清理清单来源。
 //
 // 已知边界：只能清掉发件箱仍保留的那部分（最多 AuthorBoxMaxItems 条）。
 // 更早的帖子会随收件箱的长度裁剪（TimelineMaxItems）自然淘汰。
+//
+// 注意：取关**不**使用 inbox_ref 反查。inbox_ref 是「帖→粉丝」，适合删帖；
+// 取关是「粉丝×作者近期帖」，用 authorbox 一次清单更省。
 func (s *Service) OnUnfollow(ctx context.Context, followerID, authorID uint64) error {
 	if s == nil || s.redisClient == nil {
 		return nil
 	}
-
-	members, err := s.redisClient.ZRevRange(ctx, authorBoxKey(authorID), 0, -1).Result()
-	if err != nil {
-		return fmt.Errorf("fanout: read author box for cleanup: %w", err)
-	}
-	if len(members) == 0 {
-		return nil
-	}
-
-	values := make([]any, len(members))
-	for i, m := range members {
-		values[i] = m
-	}
-	if err := s.redisClient.ZRem(ctx, timelineKey(followerID), values...).Err(); err != nil {
-		return fmt.Errorf("fanout: remove author posts from timeline: %w", err)
-	}
-
-	s.logger.Debug("cleaned timeline after unfollow",
-		zap.Uint64("followerID", followerID),
-		zap.Uint64("authorID", authorID),
-		zap.Int("removed", len(members)),
-	)
-	return nil
+	return s.removeAuthorPostsFromFollower(ctx, followerID, authorID)
 }
 
 // 编译期断言：Service 满足关系模块所需的钩子形状。

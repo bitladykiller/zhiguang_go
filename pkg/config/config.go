@@ -660,6 +660,8 @@ type FanoutConfig struct {
 	FollowBackfillLimit int `yaml:"follow_backfill_limit"`
 	// MaxPullAuthors 是读路径单次最多拉取的大 V 数量。
 	MaxPullAuthors int `yaml:"max_pull_authors"`
+	// InboxRefCleanupBatchSize 是删帖时按 inbox_ref 清理收件箱的单批粉丝数。
+	InboxRefCleanupBatchSize int `yaml:"inbox_ref_cleanup_batch_size"`
 }
 
 // ApplyDefaults 为 KnowPostDetailCacheConfig 填充缺省值。

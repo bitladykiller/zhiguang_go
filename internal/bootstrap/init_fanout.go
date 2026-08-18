@@ -101,5 +101,8 @@ func fanoutConfigFrom(cfg *config.Config) fanout.Config {
 	if fc.MaxPullAuthors > 0 {
 		out.MaxPullAuthors = fc.MaxPullAuthors
 	}
+	if fc.InboxRefCleanupBatchSize > 0 {
+		out.InboxRefCleanupBatchSize = fc.InboxRefCleanupBatchSize
+	}
 	return out
 }

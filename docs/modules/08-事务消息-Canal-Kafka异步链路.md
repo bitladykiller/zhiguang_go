@@ -483,7 +483,7 @@ sequenceDiagram
 | Relation | 更新 Redis ZSet 和用户计数 | dedupe key + ZADD/ZREM | dedupe 先落标后失败可能吞重试 |
 | Counter（旁路） | 累加实体 cnt SDS | partition applied offset + AggregationConsumer 内 dirty repairLoop | 只适用于 `counter-events`，不是 outbox 通用能力；**无独立 FailureWorker Runner** |
 | Relation 用户计数 | following/follower SDS | 消费端 `HIncrBy`（跟 ZSet 同一次 EventProcessor） | **不经** counter-events；半成功 + dedupe 先落标是已知边界 |
-| Fanout | timeline / authorbox ZSet | ZADD 天然幂等 + 长度截断 | 与搜索共享 `canal-outbox`，过滤 `KnowPostPublished` |
+| Fanout | timeline / authorbox / inbox_ref | ZADD/SADD 天然幂等 + 长度截断；删帖按 inbox_ref 分批 ZREM | 与搜索共享 `canal-outbox`，过滤 Published/Deleted/Visibility |
 
 面试时可以说：我不会把所有 consumer 说成一套幂等模型，而是按副作用语义分别处理；更不会把 fanout、counter-events 和 canal-outbox 讲成一条 topic。
 

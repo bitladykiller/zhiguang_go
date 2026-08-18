@@ -221,26 +221,42 @@ func (s *Service) pushToFollowers(ctx context.Context, event *model.FanoutEvent)
 	return nil
 }
 
-// pushBatch 用一次 pipeline 把帖子写入一批粉丝的收件箱。
+// pushBatch 用一次 pipeline 把帖子写入一批粉丝的收件箱，并维护删帖用的反向索引。
+//
+// 对每个粉丝 Fi：
+//
+//	ZADD timeline:{Fi} score postID
+//	SADD inbox_ref:{postID} Fi
+//
+// inbox_ref 与 timeline 同 TTL：收件箱过期后索引无意义，应对齐回收。
+// ZADD/SADD 均幂等，Kafka 重投不会产生重复成员。
 func (s *Service) pushBatch(ctx context.Context, fans []uint64, member string, score float64) error {
+	refKey := inboxRefKeyFromMember(member)
 	pipe := s.redisClient.Pipeline()
 	for _, fanID := range fans {
 		key := timelineKey(fanID)
 		pipe.ZAdd(ctx, key, redis.Z{Score: score, Member: member})
 		pipe.ZRemRangeByRank(ctx, key, 0, int64(-s.cfg.TimelineMaxItems-1))
 		pipe.Expire(ctx, key, s.cfg.TimelineTTL)
+		pipe.SAdd(ctx, refKey, strconv.FormatUint(fanID, 10))
 	}
+	// 每批续一次索引 TTL 即可；多批推送时最后一批的 Expire 覆盖为完整 TimelineTTL。
+	pipe.Expire(ctx, refKey, s.cfg.TimelineTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return fmt.Errorf("fanout: push batch: %w", err)
 	}
 	return nil
 }
 
-// RemovePost 从发件箱与指定粉丝的收件箱中移除一条帖子。
+// RemovePost 从发件箱与各粉丝收件箱中移除一条帖子。
 //
 // 用于知文被删除或转为不可见时清理扩散痕迹。
-// 收件箱的清理无法穷举（粉丝可能极多），因此这里只保证发件箱一定被清干净——
-// 读路径会在批量取详情时过滤掉已删除的帖子，收件箱中的残留条目不会被渲染出来。
+//
+//  1. 必清 authorbox——拉路与关注回填的数据源，死 ID 会占槽并被回填复制。
+//  2. 按 inbox_ref:{postID} 分批 ZREM 各粉丝 timeline——写扩散时维护的「推给过谁」。
+//  3. 读路径 FindByIDs 仍过滤已删帖，作为索引缺失/异步窗口的兜底。
+//
+// 大 V 未走推时 inbox_ref 为空，第 2 步 no-op，行为与「只清发件箱」一致。
 func (s *Service) RemovePost(ctx context.Context, authorID, postID uint64) error {
 	if s == nil || s.redisClient == nil {
 		return nil
@@ -248,6 +264,9 @@ func (s *Service) RemovePost(ctx context.Context, authorID, postID uint64) error
 	member := strconv.FormatUint(postID, 10)
 	if err := s.redisClient.ZRem(ctx, authorBoxKey(authorID), member).Err(); err != nil {
 		return fmt.Errorf("fanout: remove post from author box: %w", err)
+	}
+	if err := s.removePostFromFollowerInboxes(ctx, postID); err != nil {
+		return err
 	}
 	return nil
 }

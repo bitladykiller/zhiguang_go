@@ -118,11 +118,12 @@ func (h *publishRowHandler) HandleRow(ctx context.Context, row outbox.Row) error
 		return nil
 	}
 
-	// 删除 / 可见性收紧：清理发件箱，拉路不再分发该帖。
+	// 删除 / 可见性收紧：清发件箱 + 按 inbox_ref 清各粉丝收件箱副本。
 	//
-	// 收件箱副本无法穷举清理（粉丝可能极多），由读路径的 FindByIDs 过滤兜底渲染；
 	// 发件箱是拉路与关注回填的数据源，必须清干净，否则死 ID 持续占据
 	// AuthorBoxMaxItems 的槽位、还会被回填复制进新粉丝的收件箱。
+	// 收件箱副本通过写扩散时维护的 inbox_ref:{postID} 分批 ZREM；
+	// 索引缺失时读路径 FindByIDs 仍过滤已删帖，作为兜底。
 	if row.Type == knowPostDeletedType || (row.Type == knowPostVisibilityUpdatedType && !visibleInFeeds(p.Visible)) {
 		if p.CreatorID == 0 {
 			h.logger.Debug("fanout: removal event without creator_id (pre-feature), skipping",
@@ -130,7 +131,7 @@ func (h *publishRowHandler) HandleRow(ctx context.Context, row outbox.Row) error
 			return nil
 		}
 		if err := h.service.RemovePost(ctx, p.CreatorID, p.ID); err != nil {
-			return fmt.Errorf("fanout: remove post %d from author box: %w", p.ID, err)
+			return fmt.Errorf("fanout: remove post %d: %w", p.ID, err)
 		}
 		return nil
 	}
