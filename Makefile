@@ -2,6 +2,7 @@
 
 GOCACHE ?= $(CURDIR)/.gocache
 GO := env GOCACHE=$(GOCACHE) go
+COMPOSE := ./scripts/compose-up-local.sh
 
 BINARY_NAME=bin/zhiguang-server
 CONFIG ?= config/config-local.yaml
@@ -51,19 +52,19 @@ deps:
 
 # Start the full local stack
 dev-up:
-	docker compose up -d
+	$(COMPOSE) up -d
 
 # Stop the full local stack
 dev-down:
-	docker compose down
+	$(COMPOSE) down
 
 # Tail local stack logs
 dev-logs:
-	docker compose logs -f
+	$(COMPOSE) logs -f
 
 # Initialize the MySQL schema inside the running mysql container
 db-init:
-	docker compose exec -T mysql mysql -uroot -proot123 zhiguang < db/schema.sql
+	$(COMPOSE) exec -T mysql sh -lc 'mysql -uroot -p"$$MYSQL_ROOT_PASSWORD" zhiguang' < db/schema.sql
 
 # Generate local RS256 JWT keys used by config/config-local.yaml
 gen-jwt-keys:

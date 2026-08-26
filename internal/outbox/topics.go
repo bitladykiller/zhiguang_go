@@ -21,4 +21,8 @@ const (
 
 	// SearchOutboxConsumerGroup 是搜索索引消费者组 ID。
 	SearchOutboxConsumerGroup = "search-index-consumer"
+
+	// LLMSummaryConsumerGroup 是 LLM 摘要任务登记消费者组 ID。
+	// 它独立于搜索、关系和扩散消费者推进位点，避免一个投影链路故障阻塞另一条。
+	LLMSummaryConsumerGroup = "llm-summary-consumer"
 )

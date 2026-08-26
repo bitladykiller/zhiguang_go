@@ -144,6 +144,21 @@ func (h *LlmHandler) pumpSSE(c *gin.Context, ctx context.Context, streamChan cha
 		select {
 		case <-readCtx.Done():
 			goto cleanup
+		case <-done:
+			for {
+				select {
+				case token, ok := <-streamChan:
+					if !ok {
+						return
+					}
+					fmt.Fprint(c.Writer, token)
+					if flusher != nil {
+						flusher.Flush()
+					}
+				default:
+					return
+				}
+			}
 		case token, ok := <-streamChan:
 			if !ok {
 				goto cleanup
@@ -160,7 +175,10 @@ cleanup:
 		select {
 		case <-done:
 			return
-		case <-streamChan:
+		case _, ok := <-streamChan:
+			if !ok {
+				return
+			}
 		}
 	}
 }

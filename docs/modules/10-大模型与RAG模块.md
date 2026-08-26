@@ -17,7 +17,7 @@ LLM 模块当前采用“可选能力、按需降级”的策略：摘要能力�
 
 ## 3.1 摘要生成流程
 
-`SuggestDescription` 流程是：
+手动摘要建议接口 `SuggestDescription` 流程是：
 
 1. 截断正文，避免 token 过长
 2. 构造 system prompt 和 user prompt
@@ -39,6 +39,21 @@ flowchart TD
     E --> F[返回 50 字内摘要]
     G[配置缺失] --> H[模块降级不可用]
 ```
+
+### 3.1.1 发布后的异步摘要任务
+
+发布路径不会同步调用 LLM。知文发布与 `KnowPostPublished` outbox 事件在同一个 MySQL 事务内提交，Canal 将事件桥接到 Kafka；独立的 `llm-summary-consumer` 再将任务写入 `llm_summary_jobs`。
+
+```mermaid
+flowchart LR
+    A[发布事务] --> B[outbox.id]
+    B --> C[Canal]
+    C --> D[Kafka canal-outbox]
+    D --> E[llm-summary-consumer]
+    E --> F[(llm_summary_jobs)]
+```
+
+任务表的 `source_event_id` 就是 `outbox.id`，作为主键而非帖子 ID。这样 Kafka 的至少一次投递、进程重启后的消息重放都只会登记一个任务；消费者确认任务已落库后才提交 Kafka offset。当前任务登记器不读取 `content_url`、不调用模型，待正文的受控服务端读取路径确定后，再由工作器领取 `pending` 任务生成摘要。
 
 ## 3.2 RAG 查询流程
 

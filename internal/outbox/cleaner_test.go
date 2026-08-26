@@ -90,12 +90,14 @@ func TestCleaner_StartHonorsContext(t *testing.T) {
 func TestDeadLetterRepository_Create(t *testing.T) {
 	db, mock := newMockDB(t)
 	r := NewDeadLetterRepository(db)
+	raw := []byte(`{"id":42}`)
+	stored := deadLetterPayload(raw)
 
 	mock.ExpectExec(`INSERT INTO counter_failed_messages`).
-		WithArgs("canal-outbox", "key-1", `{"id":42}`, "boom").
+		WithArgs("canal-outbox", "key-1", stored, "boom").
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
-	if err := r.Create(context.Background(), "canal-outbox", "key-1", []byte(`{"id":42}`), errors.New("boom")); err != nil {
+	if err := r.Create(context.Background(), "canal-outbox", "key-1", raw, errors.New("boom")); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

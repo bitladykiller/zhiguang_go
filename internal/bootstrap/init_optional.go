@@ -3,9 +3,12 @@ package bootstrap
 import (
 	"strings"
 
+	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
 
 	"github.com/zhiguang/app/internal/llm"
+	"github.com/zhiguang/app/internal/messaging"
+	"github.com/zhiguang/app/internal/outbox"
 	"github.com/zhiguang/app/internal/storage"
 	"github.com/zhiguang/app/pkg/config"
 )
@@ -26,6 +29,23 @@ func initLLM(cfg *config.Config, logger *zap.Logger) *llm.LlmHandler {
 	descSvc := buildDescriptionService(cfg, logger)
 	ragQuerySvc := buildRagQueryService(cfg, logger)
 	return llm.NewLlmHandler(descSvc, ragQuerySvc, logger)
+}
+
+// initLLMSummaryOutboxConsumer 创建“发布事件 -> 摘要任务”的登记消费者。
+//
+// 该消费者不调用模型，故不能因 API Key 缺失而停止：先可靠地保存任务，
+// 后续模型工作器在正文来源和 LLM 都就绪时再领取 pending 任务。这样配置短暂
+// 缺失、发布高峰或服务重启都不会丢失需生成摘要的发布事件。
+func initLLMSummaryOutboxConsumer(db *sqlx.DB, cfg *config.Config, logger *zap.Logger) *llm.SummaryOutboxConsumer {
+	if cfg == nil || !cfg.Canal.Enabled {
+		return nil
+	}
+	jobs := llm.NewSummaryJobRepository(db)
+	return llm.NewSummaryOutboxConsumer(
+		messaging.NewKafkaReaderWithGroup(&cfg.Kafka, outbox.CanalOutboxTopic, outbox.LLMSummaryConsumerGroup),
+		jobs,
+		logger,
+	)
 }
 
 // initStorage 创建 OSS 存储模块的服务栈（可选，配置不完整时降级）。

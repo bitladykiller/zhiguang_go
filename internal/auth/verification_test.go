@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -12,7 +13,21 @@ import (
 	"github.com/zhiguang/app/pkg/config"
 )
 
-func newTestRedisVerification(t *testing.T) (*miniredis.Miniredis, *VerificationService) {
+type fakeCodeSender struct {
+	err       error
+	called    bool
+	recipient string
+	code      string
+}
+
+func (s *fakeCodeSender) SendCode(_ context.Context, recipient string, _ VerificationScene, code string, _ time.Duration) error {
+	s.called = true
+	s.recipient = recipient
+	s.code = code
+	return s.err
+}
+
+func newTestRedisVerification(t *testing.T) (*miniredis.Miniredis, *VerificationService, *fakeCodeSender) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
@@ -25,15 +40,16 @@ func newTestRedisVerification(t *testing.T) (*miniredis.Miniredis, *Verification
 		DailyLimit:         5,
 		OperationTimeoutMs: 0,
 	}
-	svc := NewVerificationService(rdb, cfg, zap.NewNop())
-	return mr, svc
+	sender := &fakeCodeSender{}
+	svc := NewVerificationService(rdb, cfg, sender, zap.NewNop())
+	return mr, svc, sender
 }
 
 func TestNewVerificationService(t *testing.T) {
 	t.Run("with logger", func(t *testing.T) {
 		mr := miniredis.RunT(t)
 		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-		svc := NewVerificationService(rdb, &config.VerificationConfig{}, zap.NewNop())
+		svc := NewVerificationService(rdb, &config.VerificationConfig{}, &fakeCodeSender{}, zap.NewNop())
 		if svc == nil {
 			t.Fatal("svc is nil")
 		}
@@ -42,7 +58,7 @@ func TestNewVerificationService(t *testing.T) {
 
 func TestVerification_SendCode(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		mr, svc := newTestRedisVerification(t)
+		mr, svc, sender := newTestRedisVerification(t)
 		_ = mr
 		result, err := svc.SendCode(context.Background(), SceneRegister, "13800138000")
 		if err != nil {
@@ -57,10 +73,13 @@ func TestVerification_SendCode(t *testing.T) {
 		if result.ExpireSeconds <= 0 {
 			t.Fatalf("expected positive expire seconds, got %d", result.ExpireSeconds)
 		}
+		if !sender.called || sender.recipient != "13800138000" || len(sender.code) != 6 {
+			t.Fatalf("expected email sender to receive generated code, got %+v", sender)
+		}
 	})
 
 	t.Run("interval limit", func(t *testing.T) {
-		mr, svc := newTestRedisVerification(t)
+		mr, svc, _ := newTestRedisVerification(t)
 		_ = mr
 		_, err := svc.SendCode(context.Background(), SceneLogin, "13800138001")
 		if err != nil {
@@ -73,7 +92,7 @@ func TestVerification_SendCode(t *testing.T) {
 	})
 
 	t.Run("daily limit exceeded", func(t *testing.T) {
-		mr, svc := newTestRedisVerification(t)
+		mr, svc, _ := newTestRedisVerification(t)
 		ctx := context.Background()
 		for i := 0; i < 5; i++ {
 			dailyKey := "vc:daily:REGISTER:13800138002:" + time.Now().Format("20060102")
@@ -86,11 +105,24 @@ func TestVerification_SendCode(t *testing.T) {
 			t.Fatalf("expected daily limit exceeded, got: %v", err)
 		}
 	})
+
+	t.Run("delivery failure does not save code", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		cfg := &config.VerificationConfig{CodeLength: 6, TTL: time.Minute, MaxAttempts: 3, SendInterval: time.Minute, DailyLimit: 5}
+		svc := NewVerificationService(rdb, cfg, &fakeCodeSender{err: errors.New("smtp unavailable")}, zap.NewNop())
+		if _, err := svc.SendCode(context.Background(), SceneRegister, "test@example.com"); err == nil {
+			t.Fatal("expected delivery error")
+		}
+		if mr.Exists("vc:code:REGISTER:test@example.com") || mr.Exists("vc:interval:REGISTER:test@example.com") {
+			t.Fatal("code and interval must not be stored after delivery failure")
+		}
+	})
 }
 
 func TestVerification_Verify(t *testing.T) {
 	t.Run("not found", func(t *testing.T) {
-		mr, svc := newTestRedisVerification(t)
+		mr, svc, _ := newTestRedisVerification(t)
 		_ = mr
 		vr := svc.Verify(context.Background(), SceneRegister, "nonexistent", "123456")
 		if vr.Success {

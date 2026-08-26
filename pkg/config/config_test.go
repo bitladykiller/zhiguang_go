@@ -51,6 +51,27 @@ redis:
 	}
 }
 
+func TestLoadConfig_ExpandsEnvironmentVariables(t *testing.T) {
+	t.Setenv("TEST_SMTP_PASSWORD", "local-secret")
+	content := []byte("auth:\n  verification:\n    email:\n      password: $TEST_SMTP_PASSWORD\n")
+	tmpFile, err := os.CreateTemp(t.TempDir(), "config-env-*.yaml")
+	if err != nil {
+		t.Fatalf("create temp file: %v", err)
+	}
+	if _, err := tmpFile.Write(content); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	cfg, err := LoadConfig(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.Auth.Verification.Email.Password != "local-secret" {
+		t.Fatalf("password = %q, want expanded value", cfg.Auth.Verification.Email.Password)
+	}
+}
+
 func TestLoadConfig_FileNotFound(t *testing.T) {
 	_, err := LoadConfig("non_existent_file.yaml")
 	if err == nil {

@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -100,6 +101,7 @@ func TestPollConsumer_Poll_Success(t *testing.T) {
 
 	for _, row := range rows {
 		r := Row{
+			ID:            strconv.FormatUint(row.ID, 10),
 			AggregateType: row.AggregateType,
 			AggregateID:   row.AggregateID,
 			Type:          row.Type,

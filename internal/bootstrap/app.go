@@ -82,6 +82,7 @@ func InitializeApp(configPath string) (*server.App, error) {
 	searchHandler, searchOutboxConsumer, relationOutboxConsumer := initSearch(initCtx, db, redisClient, counterSvc, cfg, logger)
 
 	llmHandler := initLLM(cfg, logger)
+	llmSummaryOutboxConsumer := initLLMSummaryOutboxConsumer(db, cfg, logger)
 	storageHandler := initStorage(cfg, logger)
 	profileHandler := initProfile(db)
 
@@ -104,7 +105,7 @@ func InitializeApp(configPath string) (*server.App, error) {
 	healthChecker := server.NewHealthChecker(db, redisClient)
 	router := server.NewRouter(handlerSet, logger, jwtSvc, healthChecker, cfg)
 
-	backgroundRunners := make([]server.BackgroundRunner, 0, 4)
+	backgroundRunners := make([]server.BackgroundRunner, 0, 5)
 	backgroundRunners = append(backgroundRunners, counterAggConsumer, &hotKeyRunner{d: hotKeyDetector})
 
 	if fanoutConsumer != nil {
@@ -123,6 +124,10 @@ func InitializeApp(configPath string) (*server.App, error) {
 		backgroundRunners = append(backgroundRunners, canalBridge, relationOutboxConsumer)
 		if searchOutboxConsumer != nil {
 			backgroundRunners = append(backgroundRunners, searchOutboxConsumer)
+		}
+		if llmSummaryOutboxConsumer != nil {
+			llmSummaryOutboxConsumer.SetFailedMessageRecorder(outbox.NewDeadLetterRepository(db))
+			backgroundRunners = append(backgroundRunners, llmSummaryOutboxConsumer)
 		}
 	} else {
 		logger.Info("canal is disabled: outbox async sync pipeline will not start")

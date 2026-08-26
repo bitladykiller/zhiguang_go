@@ -69,7 +69,7 @@
 | 模式 | 命令 | 适用场景 |
 |------|------|----------|
 | **模式 A：全 Docker 跑前后端** | `make dev-up` | 完整体验，一键启动 |
-| **模式 B：Docker 跑中间件 + 本机跑 Go 服务** | `docker compose up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch canal` + `make run` | 开发调试，热重载，断点调试 |
+| **模式 B：Docker 跑中间件 + 本机跑 Go 服务** | `./scripts/compose-up-local.sh up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch canal` + `make run` | 开发调试，热重载，断点调试 |
 
 两种模式共用同一份 `docker-compose.yml`，区别仅在于是否构建 Go 应用镜像和前端镜像。
 
@@ -78,6 +78,15 @@
 ### 模式 A：全 Docker 跑前后端
 
 #### 1. 启动 Docker 服务
+
+首次启动前，创建私密配置文件：
+
+```bash
+cp .env.local.example .env.local
+```
+
+`.env.local` 用于 MySQL、SMTP 等私密参数；LLM 的 API Key、地址和模型由启动脚本从
+CC Switch 的 Codex `model_providers.custom` 配置读取，不会写入该文件或版本库。
 
 ```bash
 make dev-up
@@ -112,12 +121,12 @@ make db-init
 #### 1. 启动中间件
 
 ```bash
-docker compose up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch canal
+./scripts/compose-up-local.sh up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch canal
 ```
 
 > 如果不需要异步投影能力，可以跳过 Canal：
 > ```bash
-> docker compose up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch
+> ./scripts/compose-up-local.sh up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch
 > ```
 
 #### 2. 初始化数据库
@@ -194,17 +203,19 @@ make dev-logs   # 跟踪 Docker Compose 日志
 make dev-down   # 停止全部 Docker 服务
 ```
 
-**关于测试对外部依赖的要求**：绝大多数用例使用 `miniredis` / `go-sqlmock` 就地起桩，无需外部服务。少数限流集成用例（`pkg/middleware/tests`）需要真实 Redis 的 `TIME` 与 ZSET 语义，会连接 `localhost:6379`；连不上时这些用例**自动 skip 而非失败**，因此本机没起 Redis 也能跑通 `make test`。若要完整验证限流行为，先 `docker compose up -d redis`。
+**关于测试对外部依赖的要求**：绝大多数用例使用 `miniredis` / `go-sqlmock` 就地起桩，无需外部服务。少数限流集成用例（`pkg/middleware/tests`）需要真实 Redis 的 `TIME` 与 ZSET 语义，会连接 `localhost:6379`；连不上时这些用例**自动 skip 而非失败**，因此本机没起 Redis 也能跑通 `make test`。若要完整验证限流行为，先 `./scripts/compose-up-local.sh up -d redis`。
 
 ### Docker 构建说明
 
 如果你使用：
 
 ```bash
-docker compose build
+./scripts/compose-up-local.sh build
 ```
 
 当前仓库的 `Dockerfile` 已做这些优化：
+
+- 运行镜像包含 `config/` 与 `db/migrations/`：应用启动时可执行版本化 MySQL 迁移，不依赖宿主机目录
 
 - Alpine `apk` 默认走国内镜像源
 - Go modules 默认走 `goproxy.cn`
@@ -221,13 +232,16 @@ docker compose build
 
 - 后端 `app` 不再直接暴露宿主机 `8080`
 - 中间件端口默认不再暴露到宿主机
-- 如果需要从宿主机直接调试 MySQL/Redis/ES，需要临时加端口映射或使用 `docker compose exec`
+- 如果需要从宿主机直接调试 MySQL/Redis/ES，需要临时加端口映射或使用 `./scripts/compose-up-local.sh exec`
 
 因此：
 
 - 第一次构建仍然会下载基础镜像和 Go 依赖，时间取决于本机网络
 - 第二次及之后的构建会明显更快
 - 如果再次出现长时间卡在 `apk add`，通常是 Docker Desktop 网络或镜像源连通性问题，不是 Go 编译本身的问题
+- Redis Stack 使用版本化命名卷。若旧的 Redis 数据卷来自更高版本，Compose 会保留旧卷并使用当前版本的新卷，避免因 RDB 格式不兼容而删数据；需要迁移旧缓存时应使用对应 Redis 版本导出后再导入。
+- Canal 使用 1.1.7 和版本化配置卷。若历史 Canal 元数据记住的 binlog 已被 MySQL 清理，Compose 会保留旧卷并让新实例从当前 binlog 位置订阅，避免 CDC 反复报错而无消息流转。
+- `make dev-up` 等 Compose 命令会经过 `scripts/compose-up-local.sh`。若 CC Switch 监听在宿主机 `127.0.0.1` 或 `localhost`，脚本会仅为容器启动改写为 `host.docker.internal`；外部 LLM 地址不会改写。Docker Desktop 与 Linux Docker 都通过 `host-gateway` 提供此别名。
 
 ## 可选能力降级说明
 
@@ -251,6 +265,7 @@ docker compose build
 | `canal.Bridge` | `canal.enabled=true` | 订阅 MySQL binlog，将 outbox 变更写入 `canal-outbox` topic |
 | `relationOutboxConsumer` | `canal.enabled=true` | 消费 `canal-outbox` 中关系类事件，投影 Redis ZSet + HIncrBy 用户计数 |
 | `searchOutboxConsumer` | `canal.enabled=true` 且 ES 可用 | 消费 `canal-outbox` 中知文类事件，回查 MySQL + 补计数后写入 ES |
+| `llmSummaryOutboxConsumer` | `canal.enabled=true` | 消费知文发布事件，以 `outbox.id` 幂等登记 `llm_summary_jobs`；不直接调用模型 |
 
 ## API 路由速查表
 
@@ -357,19 +372,21 @@ docker compose build
 
 ### Canal 异步同步链路
 
-`canal.enabled=true` 时，Go 应用会启动两个消费者 goroutine：
+`canal.enabled=true` 时，Go 应用会启动多个彼此独立的消费者 goroutine：
 
 ```
 MySQL binlog -> Canal Server -> Kafka (canal-outbox) -> relation outbox consumer
                                                       -> search outbox consumer
+                                                      -> llm summary outbox consumer -> llm_summary_jobs
 ```
 
 - **Canal Server**：通过 `docker-compose.yml` 中的自定义 Docker 镜像运行，订阅 `zhiguang.outbox` 表，
   监控 INSERT 事件（毫秒级精度），将行级变更序列化为 JSON 后投递到 Kafka topic `canal-outbox`
 - **relation outbox consumer**：消费 `canal-outbox` 中的关系类事件，投影 Redis ZSet，并在消费端 **HIncrBy** 用户 following/follower 展示数（**不经** `counter-events`）
 - **search outbox consumer**：消费 `canal-outbox` 中的 knowpost 类事件，回查 MySQL + 补计数后同步 Elasticsearch
+- **llm summary outbox consumer**：只消费 `KnowPostPublished`，把 `outbox.id` 作为 `source_event_id` 写入摘要任务表。Kafka 至少一次重投会命中主键而不创建重复任务；该消费者只登记任务，正文读取和实际模型调用由后续工作器处理。
 
-当 `canal.enabled=false` 时，不会启动上述两个消费者与 Canal Bridge，应用仍可正常提供 API 服务（仅丢失异步投影能力）。
+当 `canal.enabled=false` 时，不会启动上述 outbox 消费者与 Canal Bridge，应用仍可正常提供 API 服务（仅丢失异步投影能力）。
 
 信息流扩散采用**推拉结合**，事件复用 `canal-outbox`：
 
@@ -656,3 +673,17 @@ flowchart TD
 ```
 
 设计点：投影时回查主库，而不是完全相信事件 payload，这样 ES 文档字段可以统一由当前真值生成，避免事件格式演进导致旧字段缺失。
+
+#### LLM 摘要任务登记
+
+```mermaid
+flowchart LR
+    A[发布事务] --> B[outbox: KnowPostPublished]
+    B --> C[Canal]
+    C --> D[Kafka canal-outbox]
+    D --> E[LLM Summary Consumer]
+    E --> F{source_event_id = outbox.id}
+    F --> G[(llm_summary_jobs)]
+```
+
+设计点：消费者先将任务写入 MySQL，再提交 Kafka offset。`source_event_id` 是任务表主键，而不是帖子 ID，因此同一 Kafka 消息重放、进程崩溃后的重复消费都会被数据库唯一约束吸收。当前阶段不让消费者请求 `content_url`，避免 SSRF；确定受控正文来源后再由任务工作器领取 `pending` 任务并调用 LLM。

@@ -104,6 +104,9 @@ func (s *AuthService) SendCode(ctx context.Context, req *SendCodeRequest) (SendC
 	if err := validateIdentifier(req.IdentifierType, normalized); err != nil {
 		return SendCodeResponse{}, errcode.ErrBadRequest.WithMsg(err.Error())
 	}
+	if req.IdentifierType != IdentifierEmail {
+		return SendCodeResponse{}, errcode.ErrBadRequest.WithMsg("当前仅支持邮箱验证码")
+	}
 
 	exists := s.repo.IdentifierExists(ctx, req.IdentifierType, normalized)
 	switch req.Scene {

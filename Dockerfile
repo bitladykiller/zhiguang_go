@@ -41,6 +41,8 @@ WORKDIR /app
 
 COPY --from=builder /build/server .
 COPY config/ ./config/
+# 应用启动时执行文件迁移；运行镜像必须携带迁移文件，不能只在构建阶段存在。
+COPY db/migrations/ ./db/migrations/
 
 EXPOSE 8080
 

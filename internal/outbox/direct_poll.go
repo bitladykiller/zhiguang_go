@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -82,6 +83,7 @@ func (c *DirectPollConsumer) pollOnce(ctx context.Context, query, deleteQuery st
 		}
 
 		row := Row{
+			ID:      strconv.FormatUint(id, 10),
 			Payload: payload,
 		}
 

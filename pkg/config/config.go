@@ -192,6 +192,22 @@ type VerificationConfig struct {
 	DailyLimit         int            `yaml:"daily_limit"`
 	OperationTimeoutMs int            `yaml:"operation_timeout_ms"`
 	Lock               AuthLockConfig `yaml:"lock"`
+	Email              EmailConfig    `yaml:"email"`
+}
+
+// EmailConfig 配置验证码邮件的 SMTP 投递。密码只应由运行环境注入，
+// 不应写入受版本控制的 YAML 文件。
+type EmailConfig struct {
+	Enabled            bool   `yaml:"enabled"`
+	Host               string `yaml:"host"`
+	Port               int    `yaml:"port"`
+	Username           string `yaml:"username"`
+	Password           string `yaml:"password"`
+	From               string `yaml:"from"`
+	FromName           string `yaml:"from_name"`
+	TLSMode            string `yaml:"tls_mode"`
+	DialTimeoutMs      int    `yaml:"dial_timeout_ms"`
+	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
 }
 
 // PasswordConfig 约束密码强度策略。
@@ -360,6 +376,7 @@ type DeepSeekConfig struct {
 	APIKey      string  `yaml:"api_key"`
 	BaseURL     string  `yaml:"base_url"`
 	Model       string  `yaml:"model"`
+	APIStyle    string  `yaml:"api_style"`
 	Temperature float64 `yaml:"temperature"`
 }
 
@@ -495,6 +512,15 @@ func (c *Config) ApplyDefaults() {
 	if c.Auth.Password.MinLength <= 0 {
 		c.Auth.Password.MinLength = 8
 	}
+	if c.Auth.Verification.Email.Port <= 0 {
+		c.Auth.Verification.Email.Port = 465
+	}
+	if c.Auth.Verification.Email.TLSMode == "" {
+		c.Auth.Verification.Email.TLSMode = "implicit"
+	}
+	if c.Auth.Verification.Email.DialTimeoutMs <= 0 {
+		c.Auth.Verification.Email.DialTimeoutMs = 10000
+	}
 
 	// KnowPost defaults
 	c.KnowPost.DetailCache.ApplyDefaults()
@@ -607,6 +633,18 @@ func (c *Config) validateOptional(errs *[]string) {
 	if c.Canal.Enabled && (c.Canal.Username == "" || c.Canal.Password == "") {
 		*errs = append(*errs, "canal: username and password are required when enabled")
 	}
+	if c.Auth.Verification.Email.Enabled {
+		email := c.Auth.Verification.Email
+		if email.Host == "" || email.Username == "" || email.Password == "" || email.From == "" {
+			*errs = append(*errs, "auth.verification.email: host, username, password and from are required when enabled")
+		}
+		if email.Port <= 0 || email.Port > 65535 {
+			*errs = append(*errs, "auth.verification.email.port must be between 1 and 65535 when enabled")
+		}
+		if email.TLSMode != "implicit" && email.TLSMode != "starttls" {
+			*errs = append(*errs, "auth.verification.email.tls_mode must be implicit or starttls when enabled")
+		}
+	}
 	if c.OSS.Endpoint != "" || c.OSS.Bucket != "" || c.OSS.AccessKeyID != "" || c.OSS.AccessKeySecret != "" {
 		if c.OSS.Endpoint == "" {
 			*errs = append(*errs, "oss: endpoint is required when oss is configured")
@@ -629,6 +667,9 @@ func LoadConfig(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 容器和本机均通过环境变量提供账号、授权码等敏感配置；
+	// 仅 YAML 中显式引用的 $VAR / ${VAR} 会被替换，避免把密钥提交进仓库。
+	data = []byte(os.ExpandEnv(string(data)))
 
 	cfg := &Config{}
 	if err := yaml.Unmarshal(data, cfg); err != nil {

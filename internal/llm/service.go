@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -60,20 +61,26 @@ func (s *KnowPostDescriptionService) SuggestDescription(ctx context.Context, tit
 		systemPrompt = s.cfg.SystemPrompt
 	}
 
-	reqBody := map[string]interface{}{
-		"model": s.cfg.DeepSeek.Model,
-		"messages": []map[string]string{
-			{
-				"role":    "system",
-				"content": systemPrompt,
+	userPrompt := fmt.Sprintf("标题：%s\n内容：%s\n\n请生成不超过50字的摘要：", title, content)
+	var reqBody map[string]interface{}
+	if s.cfg.DeepSeek.APIStyle == "responses" {
+		reqBody = map[string]interface{}{
+			"model":             s.cfg.DeepSeek.Model,
+			"instructions":      systemPrompt,
+			"input":             userPrompt,
+			"temperature":       s.cfg.DeepSeek.Temperature,
+			"max_output_tokens": maxTokens,
+		}
+	} else {
+		reqBody = map[string]interface{}{
+			"model": s.cfg.DeepSeek.Model,
+			"messages": []map[string]string{
+				{"role": "system", "content": systemPrompt},
+				{"role": "user", "content": userPrompt},
 			},
-			{
-				"role":    "user",
-				"content": fmt.Sprintf("标题：%s\n内容：%s\n\n请生成不超过50字的摘要：", title, content),
-			},
-		},
-		"temperature": s.cfg.DeepSeek.Temperature,
-		"max_tokens":  maxTokens,
+			"temperature": s.cfg.DeepSeek.Temperature,
+			"max_tokens":  maxTokens,
+		}
 	}
 
 	jsonBody, err := json.Marshal(reqBody)
@@ -81,14 +88,16 @@ func (s *KnowPostDescriptionService) SuggestDescription(ctx context.Context, tit
 		return "", fmt.Errorf("suggest description: marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		s.cfg.DeepSeek.BaseURL+"/v1/chat/completions",
-		bytes.NewReader(jsonBody),
-	)
+	endpoint, err := descriptionEndpoint(s.cfg.DeepSeek)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(jsonBody))
 	if err != nil {
 		return "", fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+s.cfg.DeepSeek.APIKey)
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -120,11 +129,63 @@ func (s *KnowPostDescriptionService) SuggestDescription(ctx context.Context, tit
 		return "", fmt.Errorf("api error: %s", result.Error.Message)
 	}
 
-	if len(result.Choices) == 0 {
-		return "", fmt.Errorf("no choices returned")
+	if len(result.Choices) > 0 {
+		return strings.TrimSpace(result.Choices[0].Message.Content), nil
 	}
 
-	return strings.TrimSpace(result.Choices[0].Message.Content), nil
+	var responsesResult struct {
+		OutputText string `json:"output_text"`
+		Output     []struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(body, &responsesResult); err != nil {
+		return "", fmt.Errorf("parse responses api result: %w", err)
+	}
+	if text := strings.TrimSpace(responsesResult.OutputText); text != "" {
+		return text, nil
+	}
+	for _, output := range responsesResult.Output {
+		for _, content := range output.Content {
+			if content.Type == "output_text" || content.Type == "text" {
+				if text := strings.TrimSpace(content.Text); text != "" {
+					return text, nil
+				}
+			}
+		}
+	}
+	if s.cfg.DeepSeek.APIStyle != "responses" {
+		return "", fmt.Errorf("no choices returned")
+	}
+	return "", fmt.Errorf("no text returned")
+}
+
+func descriptionEndpoint(cfg config.DeepSeekConfig) (string, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if baseURL == "" {
+		return "", fmt.Errorf("llm base_url is empty")
+	}
+	if _, err := url.ParseRequestURI(baseURL); err != nil {
+		return "", fmt.Errorf("parse llm base_url: %w", err)
+	}
+	switch cfg.APIStyle {
+	case "", "chat_completions":
+		return apiEndpoint(baseURL, "chat/completions"), nil
+	case "responses":
+		return apiEndpoint(baseURL, "responses"), nil
+	default:
+		return "", fmt.Errorf("unsupported llm api_style %q", cfg.APIStyle)
+	}
+}
+
+func apiEndpoint(baseURL, path string) string {
+	if strings.HasSuffix(baseURL, "/v1") {
+		return baseURL + "/" + path
+	}
+	return baseURL + "/v1/" + path
 }
 
 type RagQueryService struct {

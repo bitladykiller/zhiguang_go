@@ -34,7 +34,8 @@ func initAuth(
 		return nil, nil, err
 	}
 
-	verifSvc := auth.NewVerificationService(redisClient, &cfg.Auth.Verification, logger)
+	verificationEmailSender := auth.NewSMTPCodeSender(cfg.Auth.Verification.Email)
+	verifSvc := auth.NewVerificationService(redisClient, &cfg.Auth.Verification, verificationEmailSender, logger)
 	tokenStore := auth.NewRedisRefreshTokenStore(redisClient, logger)
 	authRepo := auth.NewAuthRepository(db, logger)
 	authSvc := auth.NewAuthService(authRepo, verifSvc, jwtSvc, tokenStore, redisClient, &cfg.Auth, logger)

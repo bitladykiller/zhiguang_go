@@ -94,7 +94,7 @@ canal:
   destination: example
   username: canal
   password: ""
-  filter: zhiguang\\.outbox
+  filter: 'zhiguang\.outbox'
   batch_size: 1000
   interval_ms: 1000
   socket_timeout_ms: 60000     # Socket 超时 60秒

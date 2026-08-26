@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -96,6 +97,7 @@ func (c *PollConsumer) Start(ctx context.Context) {
 			}
 
 			r := Row{
+				ID:            strconv.FormatUint(row.ID, 10),
 				AggregateType: row.AggregateType,
 				AggregateID:   row.AggregateID,
 				Type:          row.Type,

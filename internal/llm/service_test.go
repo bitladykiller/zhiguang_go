@@ -46,6 +46,9 @@ func TestSuggestDescription_API_Success(t *testing.T) {
 		if r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("Content-Type = %q, want application/json", r.Header.Get("Content-Type"))
 		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("Authorization = %q, want bearer token", r.Header.Get("Authorization"))
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{
 			"choices": [{"message": {"content": " 这是一段AI生成的摘要 "}}]
@@ -63,6 +66,33 @@ func TestSuggestDescription_API_Success(t *testing.T) {
 	}
 	if desc != "这是一段AI生成的摘要" {
 		t.Errorf("description = %q, want %q", desc, "这是一段AI生成的摘要")
+	}
+}
+
+func TestSuggestDescription_ResponsesAPI(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			t.Errorf("path = %q, want /v1/responses", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("Authorization = %q, want bearer token", r.Header.Get("Authorization"))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"output_text":"来自 Responses API 的摘要"}`))
+	}))
+	defer server.Close()
+
+	cfg := defaultLLMConfig()
+	cfg.DeepSeek.BaseURL = server.URL + "/v1"
+	cfg.DeepSeek.APIStyle = "responses"
+	svc := newTestDescService(cfg)
+
+	desc, err := svc.SuggestDescription(context.Background(), "测试标题", "测试内容")
+	if err != nil {
+		t.Fatalf("SuggestDescription() error = %v", err)
+	}
+	if desc != "来自 Responses API 的摘要" {
+		t.Errorf("description = %q", desc)
 	}
 }
 

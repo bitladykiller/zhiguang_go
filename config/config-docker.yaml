@@ -14,7 +14,7 @@ database:
   host: mysql
   port: 3306
   user: root
-  password: "${DB_PASSWORD:-root123}"
+  password: "$MYSQL_ROOT_PASSWORD"
   name: zhiguang
   charset: utf8mb4
   max_open_conns: 50
@@ -65,6 +65,16 @@ auth:
       ttl_ms: 5000
       watchdog_ms: 15000
       retry_interval_ms: 100
+    email:
+      enabled: true
+      host: "$SMTP_HOST"
+      port: $SMTP_PORT
+      username: "$SMTP_USERNAME"
+      password: "$SMTP_PASSWORD"
+      from: "$SMTP_FROM"
+      from_name: "$SMTP_FROM_NAME"
+      tls_mode: "$SMTP_TLS_MODE"
+      dial_timeout_ms: 10000
   refresh:
     lock:
       ttl_ms: 5000
@@ -87,9 +97,10 @@ canal:
   host: canal
   port: 11111
   destination: example
-  username: ""
-  password: ""
-  filter: zhiguang\\.outbox
+  username: canal
+  password: canal
+  # 传给 Canal RPC 的正则不能双重转义；单反斜杠才表示字面量的点。
+  filter: 'zhiguang\.outbox'
   batch_size: 1000
   interval_ms: 1000
 
@@ -136,9 +147,10 @@ cache:
 
 llm:
   deepseek:
-    api_key: ""
-    base_url: ""
-    model: ""
+    api_key: "$LLM_API_KEY"
+    base_url: "$LLM_BASE_URL"
+    model: "$LLM_MODEL"
+    api_style: responses
     temperature: 0.8
   openai:
     base_url: ""

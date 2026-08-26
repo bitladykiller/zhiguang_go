@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 
 	"github.com/jmoiron/sqlx"
@@ -43,15 +44,26 @@ func (r *DeadLetterRepository) Create(ctx context.Context, topic string, message
 	if cause != nil {
 		errMsg = cause.Error()
 	}
+	storedPayload := deadLetterPayload(payload)
+
 	_, err := r.db.ExecContext(ctx, `
 INSERT INTO counter_failed_messages
     (stage, topic, message_key, entity_type, entity_id, metric, delta, payload, error_message, retry_count, status)
 VALUES ('outbox', ?, ?, '', '', '', 0, ?, ?, 0, 'pending')`,
-		topic, messageKey, string(payload), errMsg)
+		topic, messageKey, storedPayload, errMsg)
 	if err != nil {
 		return fmt.Errorf("record outbox dead letter: %w", err)
 	}
 	return nil
+}
+
+// deadLetterPayload 将任意 Kafka 原始字节安全存入 JSON 列。
+// 消费失败时原文可能本来就不是 JSON；直接写入会让"记录死信"再次失败，
+// 反而丢失唯一的补偿线索。统一 Base64 封装既保真又不依赖消息格式。
+func deadLetterPayload(payload []byte) string {
+	// 标准 Base64 只含 JSON 字符串安全字符（字母、数字、+、/、=），因此无需
+	// 再走不会失败的 json.Marshal；直接拼装可让这个"兜底"路径自身无失败点。
+	return `{"encoding":"base64","data":"` + base64.StdEncoding.EncodeToString(payload) + `"}`
 }
 
 // 编译期断言。

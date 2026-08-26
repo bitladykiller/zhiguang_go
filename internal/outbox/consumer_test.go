@@ -57,6 +57,9 @@ func TestNewConsumer_Defaults(t *testing.T) {
 	if c.retryDelay != time.Second {
 		t.Errorf("retryDelay = %v, want 1s", c.retryDelay)
 	}
+	if c.logger == nil {
+		t.Fatal("expected a no-op logger when logger is nil")
+	}
 }
 
 func TestNewConsumer_Logger(t *testing.T) {
@@ -120,7 +123,7 @@ func TestExtractRows_WrongEventType(t *testing.T) {
 }
 
 func TestExtractRows_INSERT(t *testing.T) {
-	payload := `{"table":"outbox","type":"INSERT","data":[{"aggregate_type":"knowpost","aggregate_id":"42","type":"KnowPostPublished","payload":"{}"}]}`
+	payload := `{"table":"outbox","type":"INSERT","data":[{"id":"10001","aggregate_type":"knowpost","aggregate_id":"42","type":"KnowPostPublished","payload":"{}"}]}`
 	rows, err := extractRows([]byte(payload))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -130,6 +133,9 @@ func TestExtractRows_INSERT(t *testing.T) {
 	}
 	if rows[0].AggregateType != "knowpost" || rows[0].AggregateID != "42" {
 		t.Errorf("unexpected row fields: %+v", rows[0])
+	}
+	if rows[0].ID != "10001" {
+		t.Errorf("row ID = %q, want %q", rows[0].ID, "10001")
 	}
 }
 

@@ -56,6 +56,16 @@ services:
     security_opt:
       - no-new-privileges:true
     command: ["-config", "config/config-docker.yaml"]
+    env_file:
+      - .env.local
+    environment:
+      LLM_API_KEY: ${LLM_API_KEY:?LLM_API_KEY must be supplied by scripts/compose-up-local.sh}
+      LLM_BASE_URL: ${LLM_BASE_URL:?LLM_BASE_URL must be supplied by scripts/compose-up-local.sh}
+      LLM_MODEL: ${LLM_MODEL:?LLM_MODEL must be supplied by scripts/compose-up-local.sh}
+    # Linux Docker 也提供与 Docker Desktop 一致的宿主机代理别名，供
+    # scripts/compose-up-local.sh 将 CC Switch 的本机回环地址转换后使用。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     expose:
       - "8080"
     secrets:
@@ -87,11 +97,11 @@ services:
     container_name: zhiguang-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-zhiguang_root_admin}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env.local}
       MYSQL_ROOT_HOST: "%"
       MYSQL_DATABASE: zhiguang
       MYSQL_USER: zhiguang
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-zhiguang_app_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env.local}
     command:
       - --default-authentication-plugin=mysql_native_password
       - --character-set-server=utf8mb4
@@ -103,7 +113,7 @@ services:
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_ROOT_PASSWORD:-zhiguang_root_admin}"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_ROOT_PASSWORD}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -119,7 +129,9 @@ services:
     environment:
       REDIS_ARGS: "--appendonly yes"
     volumes:
-      - redis_data:/data
+      # 数据卷按 Redis 主版本隔离：历史 redis_data 中可能留有更高 RDB 格式，
+      # 不能被当前 Redis Stack 7.2 读取。保留旧卷，避免为了本地启动删除数据。
+      - redis_stack_7_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -211,7 +223,9 @@ services:
       mysql:
         condition: service_healthy
     volumes:
-      - canal_conf:/home/admin/canal-server/conf/example
+      # Canal 的 H2 元数据会保存已消费 binlog 文件；版本化隔离旧位置，
+      # 防止历史卷指向已被 MySQL 清理的 binlog 后导致 CDC 永久无法追平。
+      - canal_1_1_7_conf:/home/admin/canal-server/conf/example
       - canal_logs:/home/admin/canal-server/logs
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 11111"]
@@ -239,13 +253,13 @@ services:
 
 volumes:
   mysql_data:
-  redis_data:
+  redis_stack_7_data:
   zookeeper_data:
   zookeeper_log:
   kafka1_data:
   kafka2_data:
   kafka3_data:
-  canal_conf:
+  canal_1_1_7_conf:
   canal_logs:
   es_data:
 

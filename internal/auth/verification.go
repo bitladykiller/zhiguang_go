@@ -38,6 +38,7 @@ const (
 type VerificationService struct {
 	redis             *redis.Client
 	config            *config.VerificationConfig
+	emailSender       CodeSender
 	sendLockOptions   redislock.Options
 	sendLockRetryWait time.Duration
 	operationTimeout  time.Duration
@@ -52,13 +53,14 @@ type VerificationService struct {
 //
 // 返回值:
 //   - *VerificationService: 验证码服务实例
-func NewVerificationService(redisClient *redis.Client, cfg *config.VerificationConfig, logger *zap.Logger) *VerificationService {
+func NewVerificationService(redisClient *redis.Client, cfg *config.VerificationConfig, emailSender CodeSender, logger *zap.Logger) *VerificationService {
 	if logger == nil {
 		logger = zap.L()
 	}
 	return &VerificationService{
 		redis:             redisClient,
 		config:            cfg,
+		emailSender:       emailSender,
 		sendLockOptions:   verificationSendLockOptions(cfg),
 		sendLockRetryWait: verificationSendRetryInterval(cfg),
 		operationTimeout:  verificationOperationTimeout(cfg),
@@ -73,10 +75,10 @@ func NewVerificationService(redisClient *redis.Client, cfg *config.VerificationC
 //  2. 发送间隔检查：检查上次发送与当前是否已间隔 config.SendInterval，防止短信轰炸
 //  3. 每日上限检查：检查当天已发送次数是否达到 config.DailyLimit，防止单个标识被大量发送
 //  4. 生成验证码：通过 crypto/rand 生成安全随机数字串
-//  5. Redis Pipeline 批量写入：验证码、间隔锁
-//  6. 日计数通过 Lua 原子递增并设置过期
-//  7. 重置尝试计数器：新验证码意味着新的尝试配额（防暴力枚举）
-//  8. 打印验证码至标准输出（开发调试用；生产环境应替换为短信/邮件渠道下发）
+//  5. 通过 SMTP 投递邮件；投递失败时不保存验证码
+//  6. Redis Pipeline 批量写入：验证码、间隔锁
+//  7. 日计数通过 Lua 原子递增并设置过期
+//  8. 重置尝试计数器：新验证码意味着新的尝试配额（防暴力枚举）
 //
 // 为什么要先加分布式锁：
 //   - 原实现先 EXISTS intervalKey 再 GET dailyKey，再写 codeKey/intervalKey。
@@ -136,6 +138,12 @@ func (s *VerificationService) SendCode(ctx context.Context, scene VerificationSc
 
 	// 生成验证码
 	code := generateCode(s.config.CodeLength, s.logger)
+	if s.emailSender == nil {
+		return nil, fmt.Errorf("发送验证码: 邮件服务未配置")
+	}
+	if err := s.emailSender.SendCode(ctx, identifier, scene, code, s.config.TTL); err != nil {
+		return nil, fmt.Errorf("发送验证码: 邮件投递失败: %w", err)
+	}
 
 	// 通过 pipeline 批量写入 Redis（验证码 + 间隔锁 + 日计数原子递增）
 	codeKey := fmt.Sprintf("%s%s:%s", prefixCode, scene, identifier)

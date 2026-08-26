@@ -19,6 +19,10 @@ import (
 
 // Row 是从 CanalEnvelope 中提取出的单条 outbox 行，已解析关键字段。
 type Row struct {
+	// ID 是 outbox 表的主键，也是下游任务的稳定幂等键。
+	// Canal 把 MySQL 的 BIGINT UNSIGNED 以字符串形式传输，保留原值可避免
+	// 在通用消费层发生无意义的数值转换或溢出。
+	ID            string
 	AggregateType string
 	AggregateID   string
 	Type          string
@@ -87,6 +91,9 @@ type Consumer struct {
 func NewConsumer(reader *kafka.Reader, handler RowHandler, logger *zap.Logger) *Consumer {
 	if reader == nil || handler == nil {
 		return nil
+	}
+	if logger == nil {
+		logger = zap.NewNop()
 	}
 	return &Consumer{
 		reader:     reader,
@@ -222,6 +229,7 @@ func extractRows(value []byte) ([]Row, error) {
 	rows := make([]Row, 0, len(envelope.Data))
 	for _, data := range envelope.Data {
 		rows = append(rows, Row{
+			ID:            data.ID,
 			AggregateType: data.AggregateType,
 			AggregateID:   data.AggregateID,
 			Type:          data.Type,

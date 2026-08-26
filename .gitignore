@@ -21,6 +21,7 @@ tmp/
 .gopath/
 .gocache/
 config/config-local.yaml
+.env.local
 *.pem
 *.key
 coverage.out
