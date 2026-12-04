@@ -64,11 +64,6 @@ func (s *Service) removeAuthorPostsFromFollower(ctx context.Context, followerID,
 }
 
 // removePostFromFollowerInboxes 按 inbox_ref 分批清理各粉丝收件箱中的该帖，并删除索引。
-//
-// 索引相对 timeline 可能「偏多」（收件箱 ZREMRANGE 裁掉后 ref 未同步）：
-// ZREM 对不存在的 member 返回 0，假阳性无害。
-//
-// 调用方应已（或即将）清掉 authorbox；本函数只负责收件箱副本 + 索引本身。
 func (s *Service) removePostFromFollowerInboxes(ctx context.Context, postID uint64) error {
 	refKey := inboxRefKey(postID)
 	member := strconv.FormatUint(postID, 10)

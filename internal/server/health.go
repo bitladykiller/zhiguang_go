@@ -36,10 +36,6 @@ func NewHealthChecker(db *sqlx.DB, redisClient *redis.Client) *HealthChecker {
 }
 
 // SetRunnerReporter 注入后台任务状态来源。
-//
-// 用 atomic 指针而非构造参数：HealthChecker 在路由装配阶段就要创建，
-// 而 *App（状态来源）要等 runner 列表齐备后才构造，二者存在先后依赖。
-// 注入发生在服务启动前，读取发生在请求处理中，用原子指针避免数据竞争。
 func (h *HealthChecker) SetRunnerReporter(r RunnerReporter) {
 	if h == nil || r == nil {
 		return

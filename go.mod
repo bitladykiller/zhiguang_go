@@ -7,7 +7,6 @@ require (
 	github.com/alicebob/miniredis/v2 v2.38.0
 	github.com/aliyun/aliyun-oss-go-sdk v3.0.2+incompatible
 	github.com/bwmarrin/snowflake v0.3.0
-	github.com/coocood/freecache v1.2.4
 	github.com/elastic/go-elasticsearch/v8 v8.12.0
 	github.com/gin-contrib/cors v1.7.1
 	github.com/gin-gonic/gin v1.12.0

@@ -78,9 +78,7 @@ func TestProcess_DuplicateDeliveryCountsOnce(t *testing.T) {
 	if len(stub.seen) != 1 {
 		t.Fatalf("dedupe keys seen=%v, want exactly one", stub.seen)
 	}
-	// ZSet 投影存在且只有一个成员
-	members, _ := srv.ZMembers("z:following:1")
-	if len(members) != 1 || members[0] != "2" {
-		t.Fatalf("following zset=%v", members)
+	if srv.Exists("z:following:1") {
+		t.Fatal("consumer wrote the relation cache")
 	}
 }

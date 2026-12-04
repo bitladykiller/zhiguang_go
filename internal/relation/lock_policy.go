@@ -64,20 +64,6 @@ func relationListCacheTTL(cfg *config.RelationConfig) time.Duration {
 	return 2 * time.Hour
 }
 
-func relationL1CacheTTL(cfg *config.RelationConfig) int {
-	if cfg != nil && cfg.L1Cache.TTLSeconds > 0 {
-		return cfg.L1Cache.TTLSeconds
-	}
-	return 600
-}
-
-func relationFillL1Limit(cfg *config.RelationConfig) int {
-	if cfg != nil && cfg.L1Cache.FillLimit > 0 {
-		return cfg.L1Cache.FillLimit
-	}
-	return 500
-}
-
 func relationMaxOffset(cfg *config.RelationConfig) int {
 	if cfg != nil && cfg.MaxOffset > 0 {
 		return cfg.MaxOffset

@@ -80,15 +80,6 @@ func NewKnowPostProjector(db sqlx.ExtContext, searchSvc *SearchService, counter 
 }
 
 // ProjectPayload 解析 outbox 事件中的 payload JSON，并对搜索索引执行 upsert 或 delete。
-//
-// 参数：
-//   - raw: outbox 事件 Payload 字段的原始 JSON 字节
-//
-// 流程：
-//  1. 解析 payloadEnvelope（包含 entity、op 和 id 字段）。
-//  2. 如果 entity != "knowpost" 或 id == 0，跳过。
-//  3. 如果 op == "delete"，执行软删除（将 ES 文档的 status 标记为 "deleted"）。
-//  4. 否则，执行 upsert：从 MySQL 查询完整数据并索引到 ES。
 func (p *KnowPostProjector) ProjectPayload(ctx context.Context, raw []byte) error {
 	if p == nil {
 		return nil
@@ -108,15 +99,6 @@ func (p *KnowPostProjector) ProjectPayload(ctx context.Context, raw []byte) erro
 }
 
 // UpsertKnowPost 从 MySQL 查询知文数据并索引到 Elasticsearch。
-//
-// 流程：
-//  1. 调用 buildSearchDocument 查询数据库并构建 ES 文档。
-//  2. 如果查询结果为空（sql.ErrNoRows），则知文可能已被物理删除，
-//     因此在 ES 中标记为 "deleted"。
-//  3. 否则，调用 searchSvc.IndexDocument 索引到 ES。
-//
-// 参数：
-//   - postID: 知文的雪花 ID
 func (p *KnowPostProjector) UpsertKnowPost(ctx context.Context, postID uint64) error {
 	doc, err := p.buildSearchDocument(ctx, postID)
 	if err != nil {
@@ -140,15 +122,6 @@ func (p *KnowPostProjector) SoftDeleteKnowPost(ctx context.Context, postID uint6
 }
 
 // buildSearchDocument 从 MySQL 查询完整知文数据并构造 ES 索引文档。
-//
-// 查询 JOIN users 表以获取作者信息，并调用 counter service 获取实时计数。
-// 如果 p.counter 为 nil，计数字段将返回 0。
-//
-// 函数调用说明：
-//   - sqlx.GetContext(ctx, p.db, &row, sql, args...):
-//     sqlx 包级函数，查询单行并映射到结构体。
-//   - time.RFC3339: 时间格式常量 "2006-01-02T15:04:05Z07:00"，
-//     用于将发布时间格式化为 ISO 8601 字符串。
 func (p *KnowPostProjector) buildSearchDocument(ctx context.Context, postID uint64) (*SearchIndexDoc, error) {
 	var row searchIndexSourceRow
 	err := sqlx.GetContext(ctx, p.db, &row, `
@@ -214,14 +187,6 @@ WHERE know_posts.id = ?
 }
 
 // buildSuggestField 构建 ES completion suggester 字段，包含标题和标签。
-//
-// 参数：
-//   - title: 知文标题字符串的指针
-//   - tags: 知文标签 JSON 数组的指针
-//
-// 返回：
-//   - *SuggestField: 包含标题和标签作为 completion 输入。
-//     如果没有有效输入则返回 nil（该字段不索引）。
 func buildSuggestField(title *string, tags *string) *SuggestField {
 	inputs := make([]string, 0, 1)
 	if text := strings.TrimSpace(strValue(title)); text != "" {
@@ -245,4 +210,27 @@ func strValue(v *string) string {
 		return ""
 	}
 	return *v
+}
+
+// Rebuild scans MySQL by primary key and projects each row into the target index.
+func (p *KnowPostProjector) Rebuild(ctx context.Context, batchSize int) error {
+	if batchSize < 1 || batchSize > 1000 {
+		return fmt.Errorf("batch size must be between 1 and 1000")
+	}
+	var after uint64
+	for {
+		var ids []uint64
+		if err := sqlx.SelectContext(ctx, p.db, &ids, "SELECT id FROM know_posts WHERE id > ? ORDER BY id LIMIT ?", after, batchSize); err != nil {
+			return fmt.Errorf("list posts for search rebuild: %w", err)
+		}
+		for _, id := range ids {
+			if err := p.UpsertKnowPost(ctx, id); err != nil {
+				return fmt.Errorf("project post %d: %w", id, err)
+			}
+			after = id
+		}
+		if len(ids) < batchSize {
+			return nil
+		}
+	}
 }

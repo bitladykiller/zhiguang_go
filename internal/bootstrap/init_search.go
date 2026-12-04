@@ -17,18 +17,6 @@ import (
 )
 
 // initSearch 创建搜索模块的完整服务栈（可选，配置不完整时降级）。
-//
-// 创建顺序：
-//  1. 检查 ES 配置完整性（hasElasticsearchConfig）
-//  2. 如果配置完整，创建 SearchService（构造时注入 counter）
-//  3. 创建 KnowPostProjector（outbox 事件 → ES 索引）
-//  4. 创建 outbox.Consumer（通用消费框架，注入 searchRowHandler）
-//  5. SearchHandler（HTTP 请求适配，svc 可能为 nil → 503）
-//
-// 返回：
-//   - *search.SearchHandler: HTTP handler（svc 非 nil 表示搜索可用）
-//   - *outbox.Consumer: 搜索索引消费者（需 Start）
-//   - *outbox.Consumer: 关系事件消费者（需 Start）
 func initSearch(
 	ctx context.Context,
 	db *sqlx.DB,
@@ -86,11 +74,6 @@ func initSearch(
 }
 
 // hasElasticsearchConfig 检查 Elasticsearch 是否已正确配置。
-//
-// 检查优先级：
-//  1. 显式 disabled（Enabled == false）→ 不启用
-//  2. 配置缺失 → 不启用
-//  3. 配置完整或 Enabled 为 nil → 启用
 func hasElasticsearchConfig(cfg *config.Config) bool {
 	if cfg.Elasticsearch.Enabled != nil && !*cfg.Elasticsearch.Enabled {
 		return false

@@ -82,15 +82,6 @@ return 0
 `)
 
 // TryAcquire 尝试获取一个带看门狗续租能力的 Redis 分布式锁。
-//
-// 返回值：
-//   - *Lock: 抢锁成功时返回锁对象
-//   - bool: 是否成功抢到锁
-//   - error: Redis 操作失败时返回错误
-//
-// 语义说明：
-//   - 这是一次性的 try-lock，不会在包内部自旋等待。
-//   - 如果调用方需要"直到拿到锁或 ctx 结束"为止的语义，应使用 AcquireWithRetry。
 func TryAcquire(ctx context.Context, client *redis.Client, lockKey string, options Options, logger *zap.Logger) (*Lock, bool, error) {
 	opts := options.normalized()
 	token := uuid.NewString()
@@ -118,15 +109,6 @@ func TryAcquire(ctx context.Context, client *redis.Client, lockKey string, optio
 }
 
 // AcquireWithRetry 持续重试直到成功获取锁或 ctx 结束。
-//
-// 使用场景：
-//   - 调用方确实需要阻塞等待锁，而不是一次 try-lock 后自己决定后续逻辑。
-//   - 例如某些串行化写操作、后台任务抢占等场景。
-//
-// 注意：
-//   - 这里仅对"锁被占用（locked=false）"做重试。
-//   - 如果 Redis 自身返回错误，则直接返回给调用方，由上层决定是否降级或告警。
-//   - retryInterval <= 0 时，默认使用 50ms。
 func AcquireWithRetry(
 	ctx context.Context,
 	client *redis.Client,
@@ -232,13 +214,6 @@ func (l *Lock) stopWatchdog() {
 }
 
 // sleepRetry 在 retryInterval 时间段内等待 ctx 取消或超时。
-//
-// 参数:
-//   - ctx: context.Context，用于取消等待
-//   - retryInterval: time.Duration，等待时长
-//
-// 返回值:
-//   - bool: true 表示等待完成未被取消；false 表示 ctx 已取消
 func sleepRetry(ctx context.Context, retryInterval time.Duration) bool {
 	timer := time.NewTimer(retryInterval)
 	defer timer.Stop()

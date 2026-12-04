@@ -1,5 +1,7 @@
 # Outbox + Canal + Kafka 异步链路
 
+> 当前实现：消费者先确认处理成功或死信落库，再提交 Kafka 位点。搜索索引可从 MySQL 重建。 以下保留历史设计供参考，运行和恢复步骤见 [README](../../README.md#核心架构说明)。
+
 ## 0. 两个必须知道的生命周期组件（重构后新增）
 
 1. **outbox.Cleaner**：标准部署（canal.enabled=true）下 outbox 表的消费者是 binlog——

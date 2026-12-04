@@ -25,7 +25,7 @@
 //
 // 语义：
 //   - MightContain=false → 一定不存在（仅过滤器已预热时）
-//   - MightContain=true  → 可能存在，必须继续 L1/L2/DB
+//   - MightContain=true  → 可能存在，必须继续 Redis/DB
 
 package cache
 
@@ -216,11 +216,6 @@ func (b *RedisBloom) IsWarm(ctx context.Context) bool {
 }
 
 // MightContain 调用第三方 CF.EXISTS。
-//
-// 返回：
-//   - false, nil：一定不存在（仅过滤器已预热）
-//   - true, nil：可能存在，或未预热 / 模块故障 fail-open
-//   - true, err：Redis 调用失败时 fail-open 并带上错误供观测
 func (b *RedisBloom) MightContain(ctx context.Context, member string) (bool, error) {
 	if b == nil || member == "" {
 		return true, nil

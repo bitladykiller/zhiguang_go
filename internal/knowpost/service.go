@@ -25,7 +25,7 @@ func parseJSON[T any](data []byte) (T, error) {
 }
 
 // detailLayoutVer 定义知文详情缓存的布局版本号。
-const detailLayoutVer = 1
+const detailLayoutVer = 2
 
 // AuditLogger 定义审计日志接口。
 type AuditLogger interface {
@@ -43,8 +43,6 @@ type KnowPostService struct {
 	repo  Repo
 	idGen *idgen.SnowflakeGenerator
 	redis *redis.Client
-	// versions 供写后失效作废本实例的版本号短缓存（详情读取侧共用同一 freecache）。
-	versions *cache.Versions
 	// bloom：写侧维护存在性过滤器——发布时 ADD、删除时 DEL；nil 表示关闭。
 	bloom     *cache.RedisBloom
 	ossCfg    *config.OssConfig
@@ -63,21 +61,10 @@ const (
 )
 
 // NewKnowPostService 使用完整依赖创建知文服务实例。
-//
-// 参数：
-//   - db: *sqlx.DB，MySQL 数据库连接实例。
-//   - idGen: *idgen.SnowflakeGenerator，雪花算法 ID 生成器（pkg/idgen，跨业务域共享）。
-//   - redisClient: *redis.Client，Redis 客户端，用于 L2 分布式缓存。
-//   - l1Cache: *cache.PrefixCache，带前缀的 L1 进程级缓存实例。
-//   - hotKey: *cache.HotKeyDetector，热点探测器。
-//   - ossCfg: *config.OssConfig，OSS 对象存储配置。
-//   - counter: CounterClient 接口实例，nil 表示不使用计数器。
-//   - feedCache: FeedCacheInvalidator 接口实例，nil 表示不失效 feed 缓存。
 func NewKnowPostService(
 	db *sqlx.DB,
 	idGen *idgen.SnowflakeGenerator,
 	redisClient *redis.Client,
-	l1Cache *cache.PrefixCache,
 	bloom *cache.RedisBloom,
 	ossCfg *config.OssConfig,
 	feedCache FeedCacheInvalidator,
@@ -93,7 +80,6 @@ func NewKnowPostService(
 		repo:      NewKnowPostRepository(db),
 		idGen:     idGen,
 		redis:     redisClient,
-		versions:  newDetailVersions(redisClient, l1Cache, cfg),
 		bloom:     bloom,
 		ossCfg:    ossCfg,
 		feedCache: feedCache,

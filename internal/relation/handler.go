@@ -18,12 +18,6 @@ type RelationHandler struct {
 }
 
 // NewRelationHandler 创建一个 RelationHandler 实例。
-//
-// 参数:
-//   - svc: RelationServiceInterface 实现，处理关系业务逻辑
-//
-// 返回:
-//   - *RelationHandler: 初始化后的处理器实例
 func NewRelationHandler(svc RelationServiceInterface) *RelationHandler {
 	return &RelationHandler{svc: svc}
 }
@@ -42,14 +36,6 @@ func (h *RelationHandler) RegisterRoutes(r *gin.RouterGroup) {
 }
 
 // Follow 处理 POST /relations/follow。
-//
-// 请求: {"to_user_id": 12345}
-// 响应: 200 {"code": 0, "data": {"success": true}}
-//
-// 边界情况:
-//   - 关注自己: 返回 400 "cannot follow yourself"。
-//   - 被限流（操作过快）: 返回 429 "rate limited or already following"。
-//   - 未登录: 返回 401。
 func (h *RelationHandler) Follow(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -79,11 +65,6 @@ func (h *RelationHandler) Follow(c *gin.Context) {
 }
 
 // Unfollow 处理 POST /relations/unfollow。
-//
-// 请求: {"to_user_id": 12345}
-// 响应: 200 {"code": 0, "data": {"success": true, "changed": true}}
-//
-//	changed=true 表示取关成功；changed=false 表示已经取消关注。
 func (h *RelationHandler) Unfollow(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -165,12 +146,6 @@ func (h *RelationHandler) Followers(c *gin.Context) {
 }
 
 // FollowingCursor 处理 GET /relations/following/cursor?user_id=12345&limit=20&cursor=。
-//
-// 功能: 查询指定用户关注的人列表，使用游标分页。
-// 注意: 这是一个公开端点，无需身份验证。
-//
-// 游标为不透明复合串（(关注时间, 用户ID) 双键，见 list.go）；空表示第一页。
-// 响应 cursor 字段原样回传取下一页；并列时间戳跨页不重不漏。
 func (h *RelationHandler) FollowingCursor(c *gin.Context) {
 	h.serveCursorList(c, h.svc.FollowingCursor)
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/coocood/freecache"
 	"go.uber.org/zap"
 
 	"github.com/zhiguang/app/internal/cache"
@@ -47,10 +46,8 @@ func InitializeApp(configPath string) (*server.App, error) {
 		return nil, fmt.Errorf("database migration: %w", mErr)
 	}
 
-	kafkaWriter := messaging.NewKafkaWriter(&cfg.Kafka)
 	canalOutboxWriter := messaging.NewTopicWriter(&cfg.Kafka, outbox.CanalOutboxTopic, false)
 
-	sharedFreeCache := newFreeCacheWithConfig(cfg)
 	hotKeyDetector := cache.NewHotKeyDetector(&cfg.Cache.HotKey, redisClient, logger)
 
 	authHandler, jwtSvc, err := initAuth(db, redisClient, cfg, logger)
@@ -63,19 +60,11 @@ func InitializeApp(configPath string) (*server.App, error) {
 		return nil, err
 	}
 
-	counterHandler, counterSvc, counterAggConsumer, err := initCounter(db, redisClient, kafkaWriter, idGen, cfg, logger)
-	if err != nil {
-		return nil, err
-	}
+	counterHandler, counterSvc := initCounter(db, redisClient, idGen, cfg, logger)
 
-	kpHandler, _, feedSvc := initKnowPost(db, redisClient, sharedFreeCache, hotKeyDetector, cfg, idGen, counterSvc, logger)
+	kpHandler, _, _ := initKnowPost(db, redisClient, hotKeyDetector, cfg, idGen, counterSvc, logger)
 
-	relHandler, relSvc := initRelation(db, redisClient, idGen, logger, &cfg.Relation)
-
-	// 扩散：写路径由 canal-outbox 消费者驱动，读路径注入 Feed 服务供 /feed/home 使用。
-	fanoutSvc, timelineReader, fanoutConsumer := initFanout(redisClient, relSvc, counterSvc, cfg, logger)
-	feedSvc.SetHomeTimelineReader(timelineReader)
-	relSvc.SetFanoutHooks(fanoutSvc)
+	relHandler, _ := initRelation(db, redisClient, idGen, logger, &cfg.Relation)
 
 	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer initCancel()
@@ -105,12 +94,7 @@ func InitializeApp(configPath string) (*server.App, error) {
 	router := server.NewRouter(handlerSet, logger, jwtSvc, healthChecker, cfg)
 
 	backgroundRunners := make([]server.BackgroundRunner, 0, 4)
-	backgroundRunners = append(backgroundRunners, counterAggConsumer, &hotKeyRunner{d: hotKeyDetector})
-
-	if fanoutConsumer != nil {
-		fanoutConsumer.SetFailedMessageRecorder(outbox.NewDeadLetterRepository(db))
-		backgroundRunners = append(backgroundRunners, fanoutConsumer)
-	}
+	backgroundRunners = append(backgroundRunners, &hotKeyRunner{d: hotKeyDetector})
 
 	// outbox 表清理：标准部署下 Canal 只读 binlog、从不删行，
 	// 没有清理任务时该表只增不减（每次发帖/关注都插一行）。详见 outbox.Cleaner。
@@ -133,22 +117,9 @@ func InitializeApp(configPath string) (*server.App, error) {
 	// 因此状态来源在 App 构造完成后回注，让 /health/runners 能反映异步链路存活。
 	healthChecker.SetRunnerReporter(app)
 	app.AddCleanup(
-		func(context.Context) error { return kafkaWriter.Close() },
 		func(context.Context) error { return canalOutboxWriter.Close() },
 		func(context.Context) error { return redisClient.Close() },
 		func(context.Context) error { return db.Close() },
 	)
 	return app, nil
-}
-
-func newFreeCacheWithConfig(cfg *config.Config) *freecache.Cache {
-	totalMB := cfg.Cache.L2.PublicCfg.MaxSize + cfg.Cache.L2.MineCfg.MaxSize
-	if totalMB <= 0 {
-		if cfg.Cache.L2.PublicCfg.FreeCacheDefaultMB > 0 {
-			totalMB = cfg.Cache.L2.PublicCfg.FreeCacheDefaultMB
-		} else {
-			totalMB = 32
-		}
-	}
-	return freecache.NewCache(totalMB * 1024 * 1024)
 }

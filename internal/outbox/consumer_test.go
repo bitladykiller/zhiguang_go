@@ -281,6 +281,42 @@ func TestLogWarn_NilLogger(t *testing.T) {
 	c.logWarn("test", errors.New("err"))
 }
 
+type commitSpy struct {
+	messageReader
+	commits int
+}
+
+func (r *commitSpy) CommitMessages(context.Context, ...kafka.Message) error {
+	r.commits++
+	return nil
+}
+
+type recorderFunc func(context.Context, string, string, []byte, error) error
+
+func (f recorderFunc) Create(ctx context.Context, topic, key string, data []byte, err error) error {
+	return f(ctx, topic, key, data, err)
+}
+
+func TestDeadLetterIsPersistedBeforeCommit(t *testing.T) {
+	reader := &commitSpy{}
+	c := &Consumer{reader: reader, maxRetries: 1, retryDelay: time.Millisecond, groupID: "search"}
+	saves := 0
+	c.SetFailedMessageRecorder(recorderFunc(func(_ context.Context, topic, key string, _ []byte, _ error) error {
+		saves++
+		if reader.commits != 0 || key != "search:1:7" || topic != "events" {
+			t.Fatalf("unexpected write order or identity: commits=%d topic=%q key=%q", reader.commits, topic, key)
+		}
+		if saves == 1 {
+			return errors.New("database unavailable")
+		}
+		return nil
+	}))
+	msg := kafka.Message{Topic: "events", Partition: 1, Offset: 7, Value: []byte("not JSON")}
+	if !c.finishMessage(context.Background(), msg) || saves != 2 || reader.commits != 1 {
+		t.Fatalf("saves = %d, commits = %d", saves, reader.commits)
+	}
+}
+
 func TestLogWarn_WithLogger(t *testing.T) {
 	logger := zap.NewNop()
 	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, logger)

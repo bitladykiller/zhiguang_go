@@ -53,12 +53,6 @@ type CounterFailedMessageRepository struct {
 }
 
 // NewCounterFailedMessageRepository 创建 CounterFailedMessageRepository 实例。
-//
-// 参数:
-//   - db: *sqlx.DB，用于写入失败消息的数据库连接
-//
-// 返回值:
-//   - *CounterFailedMessageRepository: 已初始化的仓储实例；db 为 nil 时返回 nil
 func NewCounterFailedMessageRepository(db *sqlx.DB) *CounterFailedMessageRepository {
 	if db == nil {
 		return nil
@@ -118,15 +112,6 @@ INSERT INTO counter_failed_messages (
 }
 
 // ListPending 查询指定数量的 pending 状态失败记录。
-//
-// 参数:
-//   - ctx: context.Context，上下文
-//   - limit: int，查询数量上限
-//   - offset: int，偏移量
-//
-// 返回值:
-//   - []*CounterFailedMessage: 失败记录列表
-//   - error: 查询失败时返回错误
 func (r *CounterFailedMessageRepository) ListPending(ctx context.Context, limit, offset int) ([]*CounterFailedMessage, error) {
 	if r == nil || r.db == nil {
 		return nil, nil
@@ -135,7 +120,7 @@ func (r *CounterFailedMessageRepository) ListPending(ctx context.Context, limit,
 	if err := r.db.SelectContext(ctx, &messages, `
 SELECT id, stage, topic, message_key, entity_type, entity_id, metric, delta, payload, error_message, retry_count, status, created_at, updated_at
 FROM counter_failed_messages
-WHERE status = 'pending'
+WHERE status = 'pending' AND stage <> 'outbox'
 ORDER BY id ASC
 LIMIT ? OFFSET ?
 `, limit, offset); err != nil {
@@ -145,15 +130,6 @@ LIMIT ? OFFSET ?
 }
 
 // UpdateStatus 更新失败记录的状态和错误信息。
-//
-// 参数:
-//   - ctx: context.Context，上下文
-//   - id: uint64，记录主键
-//   - status: string，新状态（"recovered" / "failed"）
-//   - errorMessage: string，错误信息，空字符串表示清空
-//
-// 返回值:
-//   - error: 更新失败时返回错误
 func (r *CounterFailedMessageRepository) UpdateStatus(ctx context.Context, id uint64, status, errorMessage string) error {
 	if r == nil || r.db == nil {
 		return nil

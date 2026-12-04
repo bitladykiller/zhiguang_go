@@ -83,3 +83,13 @@ var (
 		},
 	)
 )
+
+var OutboxConsumerFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "outbox_consumer_failures_total",
+	Help: "Outbox consumer failures by consumer group and stage.",
+}, []string{"group", "stage"})
+
+var OutboxLastProcessedAge = promauto.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "outbox_last_processed_message_age_seconds",
+	Help: "Age of the last committed Kafka message at commit time.",
+}, []string{"group"})

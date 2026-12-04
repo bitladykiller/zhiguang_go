@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jmoiron/sqlx"
+
 	"github.com/alicebob/miniredis/v2"
-	"github.com/coocood/freecache"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 
-	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/internal/counter"
 	"github.com/zhiguang/app/pkg/config"
 )
@@ -27,12 +27,9 @@ func strPtr(s string) *string { return &s }
 func newTestFeedService(t *testing.T, srv *miniredis.Miniredis) *KnowPostFeedService {
 	t.Helper()
 	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
-	shared := freecache.NewCache(100 * 1024)
 	return &KnowPostFeedService{
-		redis:    rdb,
-		l1Public: &cache.PrefixCache{Cache: shared, Prefix: "p:"},
-		l1Mine:   &cache.PrefixCache{Cache: shared, Prefix: "m:"},
-		logger:   zap.NewNop(),
+		redis:  rdb,
+		logger: zap.NewNop(),
 	}
 }
 
@@ -63,51 +60,6 @@ func TestClamp(t *testing.T) {
 		}
 	}
 }
-
-func TestBoolToStr(t *testing.T) {
-	if got := boolToStr(true); got != "1" {
-		t.Errorf("boolToStr(true) = %q, want %q", got, "1")
-	}
-	if got := boolToStr(false); got != "0" {
-		t.Errorf("boolToStr(false) = %q, want %q", got, "0")
-	}
-}
-
-// ============================================================================
-// parseFeedPage
-// ============================================================================
-
-func TestParseFeedPage_Valid(t *testing.T) {
-	svc := &KnowPostFeedService{}
-	data := mustMarshal(t, &FeedPageResponse{Items: []FeedItemResponse{{ID: "1"}}, Page: 1, Size: 10, HasMore: false})
-	resp, err := svc.parseFeedPage(data)
-	if err != nil {
-		t.Fatalf("parseFeedPage() error = %v", err)
-	}
-	if len(resp.Items) != 1 || resp.Items[0].ID != "1" {
-		t.Errorf("unexpected items: %+v", resp.Items)
-	}
-}
-
-func TestParseFeedPage_InvalidJSON(t *testing.T) {
-	svc := &KnowPostFeedService{}
-	_, err := svc.parseFeedPage([]byte(`{invalid`))
-	if err == nil {
-		t.Fatal("expected error for invalid JSON")
-	}
-}
-
-func TestParseFeedPage_EmptyData(t *testing.T) {
-	svc := &KnowPostFeedService{}
-	_, err := svc.parseFeedPage([]byte{})
-	if err == nil {
-		t.Fatal("expected error for empty data")
-	}
-}
-
-// ============================================================================
-// feedVersion
-// ============================================================================
 
 func TestFeedVersion_KeyExists(t *testing.T) {
 	srv := miniredis.RunT(t)
@@ -192,28 +144,6 @@ func TestEnrichItems_NilCounter(t *testing.T) {
 // cacheFeedPage
 // ============================================================================
 
-func TestCacheFeedPage(t *testing.T) {
-	shared := freecache.NewCache(100 * 1024)
-	svc := &KnowPostFeedService{
-		l1Public: &cache.PrefixCache{Cache: shared, Prefix: "p:"},
-		logger:   nil,
-	}
-	resp := &FeedPageResponse{Items: []FeedItemResponse{{ID: "1"}}, Page: 1, Size: 10}
-	svc.cacheFeedPage("test:key", resp, svc.l1Public)
-
-	val, err := shared.Get([]byte("p:test:key"))
-	if err != nil {
-		t.Fatalf("shared.Get: %v", err)
-	}
-	var decoded FeedPageResponse
-	if err := json.Unmarshal(val, &decoded); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if len(decoded.Items) != 1 || decoded.Items[0].ID != "1" {
-		t.Errorf("unexpected cached data: %+v", decoded)
-	}
-}
-
 // ============================================================================
 // mapRowsToItems
 // ============================================================================
@@ -282,51 +212,30 @@ func TestMapRowsToItems_WithCounter(t *testing.T) {
 // recordItemHotKeys（零值 service 不得 panic）
 // ============================================================================
 
-func TestRecordItemHotKeys_NilDeps(t *testing.T) {
-	svc := &KnowPostFeedService{}
-	// hotKey / redis / logger 均为 nil 时应静默返回而非 panic
-	svc.recordItemHotKeys(context.Background(), []FeedItemResponse{{ID: "1"}})
-	svc.recordItemHotKeys(context.Background(), nil)
-}
-
-// ============================================================================
-// KnowPostFeedService 零值/边界
-// ============================================================================
-
 func TestNewKnowPostFeedService(t *testing.T) {
-	svc := NewKnowPostFeedService(nil, nil, nil, nil, nil, nil, zap.NewNop(), nil)
+	svc := NewKnowPostFeedService(nil, nil, nil, nil, zap.NewNop(), nil)
 	if svc == nil {
 		t.Fatal("NewKnowPostFeedService returned nil")
 	}
 	p := svc.feedCacheTTLValues()
-	if p.safeSize != 50 || p.l1PublicTTL != 15 || p.extendBase != 60 {
-		t.Fatalf("nil cfg defaults: safeSize=%d l1PublicTTL=%d extendBase=%d", p.safeSize, p.l1PublicTTL, p.extendBase)
+	if p.safeSize != 50 {
+		t.Fatalf("nil cfg defaults: safeSize=%d", p.safeSize)
 	}
 }
 
 func TestFeedCacheTTLValues_FromConfig(t *testing.T) {
 	svc := &KnowPostFeedService{
 		cfg: &config.KnowPostFeedCacheConfig{
-			SafeSize:         20,
-			L1TTLSeconds:     7,
-			L2IDListTTLBase:  40,
-			L2IDListJitter:   5,
-			L2HasMoreTTLBase: 3,
-			L2HasMoreJitter:  2,
-			L2ItemTTLBase:    40,
-			L2ItemJitter:     5,
-			L2MineTTLBase:    12,
-			L2MineJitter:     3,
-			L1MineTTLSeconds: 9,
-			ExtendTTLBase:    90,
-			TTLLow:           10,
-			TTLMedium:        20,
-			TTLHigh:          100,
+			SafeSize:          20,
+			PublicPageTTLBase: 3,
+			PublicPageJitter:  2,
+			L2MineTTLBase:     12,
+			L2MineJitter:      3,
 		},
 	}
 	p := svc.feedCacheTTLValues()
-	if p.safeSize != 20 || p.l1PublicTTL != 7 || p.idListBase != 40 || p.hasMoreBase != 3 ||
-		p.itemBase != 40 || p.mineL2Base != 12 || p.l1MineTTL != 9 || p.extendBase != 90 {
+	if p.safeSize != 20 || p.publicTTLBase != 3 ||
+		p.mineL2Base != 12 {
 		t.Fatalf("unexpected feedCacheParams from cfg: %+v", p)
 	}
 }
@@ -359,15 +268,11 @@ func TestFeedService_NilMethodsDontPanic(t *testing.T) {
 func TestInvalidateAfterPostMutation(t *testing.T) {
 	srv := miniredis.RunT(t)
 	svc := newTestFeedService(t, srv)
-	srv.Set("feed:item:42", `{"id":"42"}`)
 	srv.Set("feed:public:version", "5")
 	srv.Set("feed:mine:version:1001", "3")
 
 	svc.InvalidateAfterPostMutation(context.Background(), 42, 1001)
 
-	if srv.Exists("feed:item:42") {
-		t.Error("feed:item:42 should be deleted")
-	}
 	gotPublic, _ := srv.Get("feed:public:version")
 	if gotPublic != "6" {
 		t.Errorf("public version = %s, want 6", gotPublic)
@@ -380,79 +285,6 @@ func TestInvalidateAfterPostMutation(t *testing.T) {
 
 // ============================================================================
 // writeFragmentCaches 子方法（测核心 Redis 操作）
-// ============================================================================
-
-func TestWriteFeedIDListCache(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-	rows := []KnowPostFeedRow{
-		{ID: 1},
-		{ID: 2},
-	}
-
-	svc.writeFeedIDListCache(context.Background(), "feed:test:ids", "feed:test:hasMore", rows, true)
-
-	if !srv.Exists("feed:test:ids") {
-		t.Error("ids key should exist")
-	}
-	if !srv.Exists("feed:test:hasMore") {
-		t.Error("hasMore key should exist")
-	}
-	hasMore, _ := srv.Get("feed:test:hasMore")
-	if hasMore != "1" {
-		t.Errorf("hasMore = %q, want '1'", hasMore)
-	}
-}
-
-func TestWriteFeedIDListCache_EmptyRows(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-	// should not panic or create keys
-	svc.writeFeedIDListCache(context.Background(), "feed:test:ids", "feed:test:hasMore", nil, false)
-}
-
-// ============================================================================
-// getPublicFeedL1 / getPublicFeedL2（无 DB 路径测试）
-// ============================================================================
-
-func TestGetPublicFeedL1_Hit(t *testing.T) {
-	svc := &KnowPostFeedService{
-		l1Public: &cache.PrefixCache{Cache: freecache.NewCache(100 * 1024), Prefix: "p:"},
-	}
-	resp := &FeedPageResponse{Items: []FeedItemResponse{{ID: "1"}}, Page: 1, Size: 10, HasMore: false}
-	data := mustMarshal(t, resp)
-	svc.l1Public.Set([]byte("feed:test:key"), data, 60)
-
-	got := svc.getPublicFeedL1(context.Background(), "feed:test:key", nil)
-	if got == nil {
-		t.Fatal("expected hit")
-	}
-	if len(got.Items) != 1 || got.Items[0].ID != "1" {
-		t.Errorf("unexpected items: %+v", got.Items)
-	}
-}
-
-func TestGetPublicFeedL1_Miss(t *testing.T) {
-	svc := &KnowPostFeedService{
-		l1Public: &cache.PrefixCache{Cache: freecache.NewCache(100 * 1024), Prefix: "p:"},
-	}
-	got := svc.getPublicFeedL1(context.Background(), "feed:test:nonexist", nil)
-	if got != nil {
-		t.Error("expected nil for cache miss")
-	}
-}
-
-func TestGetPublicFeedL2_Miss(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-	got := svc.getPublicFeedL2(context.Background(), "feed:test:nonexist:ids", "feed:test:nonexist:hasMore", 1, 10, nil, "local:key")
-	if got != nil {
-		t.Error("expected nil for cache miss")
-	}
-}
-
-// ============================================================================
-// enrichItems 边界：counter 查询失败
 // ============================================================================
 
 type stubCounterFailing struct{}
@@ -557,41 +389,6 @@ func TestEnrichItems_CounterReturnsNil(t *testing.T) {
 // assembleFromCache（简化版：只测不存在的路径）
 // ============================================================================
 
-func TestAssembleFromCache_NoIDs(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-	resp := svc.assembleFromCache(context.Background(), "feed:test:ids", "feed:test:hasMore", 1, 10)
-	if resp != nil {
-		t.Error("expected nil when no IDs in cache")
-	}
-}
-
-// ============================================================================
-// cache_isolation 测试
-// ============================================================================
-
-func TestPrefixCache_Isolation(t *testing.T) {
-	shared := freecache.NewCache(100 * 1024)
-	p1 := &cache.PrefixCache{Cache: shared, Prefix: "a:"}
-	p2 := &cache.PrefixCache{Cache: shared, Prefix: "b:"}
-
-	p1.Set([]byte("key1"), []byte("value1"), 60)
-	p2.Set([]byte("key1"), []byte("value2"), 60)
-
-	got1, _ := p1.Get([]byte("key1"))
-	got2, _ := p2.Get([]byte("key1"))
-	if string(got1) != "value1" {
-		t.Errorf("p1 key1 = %q, want 'value1'", string(got1))
-	}
-	if string(got2) != "value2" {
-		t.Errorf("p2 key1 = %q, want 'value2'", string(got2))
-	}
-}
-
-// ============================================================================
-// time-based：确保存活的公共方法
-// ============================================================================
-
 func TestCurrentPublicFeedVersion(t *testing.T) {
 	srv := miniredis.RunT(t)
 	svc := newTestFeedService(t, srv)
@@ -638,62 +435,42 @@ func TestMapRowsToItems_Concurrent(t *testing.T) {
 // GetPublicFeed - 缓存测试
 // ============================================================================
 
-func TestGetPublicFeed_CacheMiss_DBFallback(t *testing.T) {
+type publicFeedTestRepo struct {
+	mockRepo
+	rows  []KnowPostFeedRow
+	calls int
+}
+
+func (r *publicFeedTestRepo) ListFeedPublic(_ context.Context, _, _ int) ([]KnowPostFeedRow, error) {
+	r.calls++
+	return r.rows, nil
+}
+
+func TestGetPublicFeed_CachesEmptyPageUntilInvalidated(t *testing.T) {
 	srv := miniredis.RunT(t)
 	svc := newTestFeedService(t, srv)
+	repo := &publicFeedTestRepo{}
+	svc.repo = repo
+	ctx := context.Background()
 
-	svc.repo = &mockRepo{
-		detail: &KnowPostDetailRow{
-			ID:             1,
-			Title:          strPtr("feed1"),
-			CreatorID:      42,
-			AuthorNickname: "author1",
-			Visible:        KnowPostVisibilityPublic,
-			Status:         KnowPostStatusPublished,
-		},
+	for range 2 {
+		resp, err := svc.GetPublicFeed(ctx, 1, 10, nil)
+		if err != nil || resp == nil || resp.Items == nil || len(resp.Items) != 0 || resp.HasMore || resp.Page != 1 || resp.Size != 10 {
+			t.Fatalf("empty page = %+v, err = %v", resp, err)
+		}
+	}
+	if repo.calls != 1 {
+		t.Fatalf("DB calls = %d, want 1", repo.calls)
 	}
 
-	// 缓存全部 miss → 进入 getPublicFeedUnderLock → DB 回源
-	resp, err := svc.GetPublicFeed(context.Background(), 1, 10, nil)
-	if err != nil {
-		t.Fatalf("GetPublicFeed() error = %v", err)
-	}
-	if resp == nil {
-		t.Fatal("response should not be nil")
-	}
-	if resp.Page != 1 || resp.Size != 10 {
-		t.Errorf("page/size = %d/%d, want 1/10", resp.Page, resp.Size)
+	repo.rows = []KnowPostFeedRow{{ID: 1}}
+	svc.InvalidateAfterPostMutation(ctx, 1, 42)
+	resp, err := svc.GetPublicFeed(ctx, 1, 10, nil)
+	if err != nil || resp == nil || len(resp.Items) != 1 || resp.Items[0].ID != "1" || repo.calls != 2 {
+		t.Fatalf("page after invalidation = %+v, err = %v, DB calls = %d", resp, err, repo.calls)
 	}
 }
 
-func TestGetPublicFeed_PartialCacheHit(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-
-	// 给一个空的 mockRepo，确保 DB 回源路径不会 panic
-	svc.repo = &mockRepo{}
-
-	// 预设 L2 碎片缓存 — 只设置部分条目模拟部分命中
-	idsKey := "feed:public:ids:1:10:0:1"
-
-	srv.Lpush(idsKey, "100")
-	srv.Lpush(idsKey, "200")
-	srv.Set("feed:item:100", `{"id":"100","title":"item100","author_nickname":"n1"}`)
-	// 故意不设置 feed:item:200 → 部分缺失 → assembleFromCache 返回 nil
-
-	_, err := svc.GetPublicFeed(context.Background(), 1, 10, nil)
-	// 由于 repo 是 nil（test helper 未设置），会走入 DB 回源失败
-	// 但我们验证不 panic，且正确 fallthrough
-	if err == nil {
-		t.Log("partial cache hit fell through to DB (expected to fail because repo is nil)")
-	}
-}
-
-// ============================================================================
-// 公共 Feed 的 L1 整页缓存不得携带用户维度状态
-// ============================================================================
-
-// stubCounterPerUser 按用户 ID 返回不同的点赞/收藏状态。
 type stubCounterPerUser struct{}
 
 func (s *stubCounterPerUser) GetCounts(_ context.Context, _, _ string, _ []string) (map[string]int32, error) {
@@ -745,26 +522,23 @@ func (s *stubCounterPerUser) IsLikedAndFaved(_ context.Context, _ uint64, _, _ s
 	return false, false, nil
 }
 
-// TestPublicFeedL1_DoesNotLeakUserStateAcrossUsers 回归测试：
-// 公共 Feed 的 L1 整页缓存键不含用户 ID，是全体用户共享的一份数据。
+// TestPublicFeedRedis_DoesNotLeakUserStateAcrossUsers 回归测试：
+// 公共 Feed 的 Redis 碎片缓存键不含用户 ID，是全体用户共享的一份数据。
 // 历史缺陷：L2 组装路径把已叠加当前用户 Liked/Faved 的响应直接写进了这份共享缓存，
-// 后续命中 L1 的其他用户会读到前一个用户的点赞收藏状态。
-func TestPublicFeedL1_DoesNotLeakUserStateAcrossUsers(t *testing.T) {
+// 后续命中 Redis 的其他用户会读到前一个用户的点赞收藏状态。
+func TestPublicFeedRedis_DoesNotLeakUserStateAcrossUsers(t *testing.T) {
 	srv := miniredis.RunT(t)
 	svc := newTestFeedService(t, srv)
 	svc.counter = &stubCounterPerUser{}
 
-	const idsKey = "feed:public:ids:test"
-	const hasMoreKey = idsKey + ":hasMore"
-	const localPageKey = "feed:public:10:1:v1:1"
-
-	srv.Lpush(idsKey, "100")
-	srv.Set("feed:item:100", `{"id":"100","title":"t"}`)
-	srv.Set(hasMoreKey, "0")
-
-	// 用户 1 走 L2 组装路径，顺带把整页写入共享的 L1。
+	repo := &publicFeedTestRepo{rows: []KnowPostFeedRow{{ID: 100}}}
+	svc.repo = repo
+	ctx := context.Background()
 	userOne := uint64(1)
-	respOne := svc.getPublicFeedL2(context.Background(), idsKey, hasMoreKey, 1, 10, &userOne, localPageKey)
+	respOne, err := svc.GetPublicFeed(ctx, 1, 10, &userOne)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if respOne == nil || len(respOne.Items) != 1 {
 		t.Fatalf("user 1: unexpected response %+v", respOne)
 	}
@@ -772,23 +546,12 @@ func TestPublicFeedL1_DoesNotLeakUserStateAcrossUsers(t *testing.T) {
 		t.Fatal("user 1 should see Liked=true")
 	}
 
-	// 落盘到 L1 的必须是不含用户状态的公共视图。
-	raw, err := svc.l1Public.Get([]byte(localPageKey))
-	if err != nil {
-		t.Fatalf("expected page cached in L1: %v", err)
-	}
-	var cached FeedPageResponse
-	if err := json.Unmarshal(raw, &cached); err != nil {
-		t.Fatalf("unmarshal L1 payload: %v", err)
-	}
-	if cached.Items[0].Liked != nil || cached.Items[0].Faved != nil {
-		t.Errorf("L1 payload must not carry per-user state, got Liked=%v Faved=%v",
-			cached.Items[0].Liked, cached.Items[0].Faved)
-	}
-
-	// 用户 2 命中同一份 L1，必须看到属于自己的状态。
+	// 用户 2 命中同一份 Redis，必须看到属于自己的状态。
 	userTwo := uint64(2)
-	respTwo := svc.getPublicFeedL1(context.Background(), localPageKey, &userTwo)
+	respTwo, err := svc.GetPublicFeed(ctx, 1, 10, &userTwo)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if respTwo == nil || len(respTwo.Items) != 1 {
 		t.Fatalf("user 2: unexpected response %+v", respTwo)
 	}
@@ -800,138 +563,34 @@ func TestPublicFeedL1_DoesNotLeakUserStateAcrossUsers(t *testing.T) {
 	}
 
 	// 匿名访问不应带任何用户状态。
-	respAnon := svc.getPublicFeedL1(context.Background(), localPageKey, nil)
+	respAnon, err := svc.GetPublicFeed(ctx, 1, 10, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if respAnon == nil || len(respAnon.Items) != 1 {
 		t.Fatalf("anonymous: unexpected response %+v", respAnon)
+	}
+	if repo.calls != 1 {
+		t.Fatalf("DB calls = %d", repo.calls)
 	}
 	if respAnon.Items[0].Liked != nil || respAnon.Items[0].Faved != nil {
 		t.Error("anonymous request must not carry Liked/Faved")
 	}
 }
 
-// ============================================================================
-// recordItemHotKeys：批量热度探测与 TTL 延长
-// ============================================================================
-
-func newTestHotKeyDetector(rdb *redis.Client) *cache.HotKeyDetector {
-	return cache.NewHotKeyDetector(&config.HotKeyConfig{
-		BucketSizeSeconds:    6,
-		BucketCount:          10,
-		FlushIntervalSeconds: 6,
-		StatTTLSeconds:       120,
-		LevelLow:             5,
-		LevelMedium:          20,
-		LevelHigh:            50,
-		ExtendLowSeconds:     20,
-		ExtendMediumSeconds:  60,
-		ExtendHighSeconds:    120,
-		HotMarkTTLSeconds:    60,
-	}, rdb, zap.NewNop())
-}
-
-// TestRecordItemHotKeys_ExtendsOnlyHotItems 验证只有热点条目的碎片缓存 TTL 被延长。
-//
-// 冷条目必须完全跳过 TTL 延长：这正是把逐条 Redis 往返压缩掉的关键——
-// 一页里通常只有极少数是热点，为冷条目发起的 EXPIRE 全是无效开销。
-func TestRecordItemHotKeys_ExtendsOnlyHotItems(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-	svc.hotKey = newTestHotKeyDetector(svc.redis)
-
-	ctx := context.Background()
-
-	// item 100 被标记为 MEDIUM 热点（标记值即等级），item 200 是冷键
-	srv.Set("hotkey:active:knowpost:100", "2")
-	srv.Set("feed:item:100", `{"id":"100"}`)
-	srv.Set("feed:item:200", `{"id":"200"}`)
-	srv.SetTTL("feed:item:100", 30*time.Second)
-	srv.SetTTL("feed:item:200", 30*time.Second)
-
-	svc.recordItemHotKeys(ctx, []FeedItemResponse{{ID: "100"}, {ID: "200"}})
-
-	// extendBase 默认 60，MEDIUM 追加 60 → 目标 120s，应从 30s 被抬高
-	if got := srv.TTL("feed:item:100"); got != 120*time.Second {
-		t.Errorf("hot item TTL = %v, want 120s", got)
-	}
-	// 冷键的 TTL 必须原样不动
-	if got := srv.TTL("feed:item:200"); got != 30*time.Second {
-		t.Errorf("cold item TTL = %v, want 30s (untouched)", got)
-	}
-}
-
-// TestRecordItemHotKeys_AllColdSkipsRedis 验证整页无热点时不产生任何 Redis 写入。
-func TestRecordItemHotKeys_AllColdSkipsRedis(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-	svc.hotKey = newTestHotKeyDetector(svc.redis)
-
-	srv.Set("feed:item:1", `{"id":"1"}`)
-	srv.SetTTL("feed:item:1", 10*time.Second)
-
-	svc.recordItemHotKeys(context.Background(), []FeedItemResponse{{ID: "1"}, {ID: "2"}, {ID: "3"}})
-
-	if got := srv.TTL("feed:item:1"); got != 10*time.Second {
-		t.Errorf("cold item TTL = %v, want 10s (untouched)", got)
-	}
-}
-
-// TestRecordItemHotKeys_NoHotKeyDetector 验证未装配探测器时直接返回。
-func TestRecordItemHotKeys_NoHotKeyDetector(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-
-	srv.Set("feed:item:1", `{"id":"1"}`)
-	srv.SetTTL("feed:item:1", 10*time.Second)
-
-	svc.recordItemHotKeys(context.Background(), []FeedItemResponse{{ID: "1"}})
-
-	if got := srv.TTL("feed:item:1"); got != 10*time.Second {
-		t.Errorf("TTL = %v, want 10s (untouched when detector is absent)", got)
-	}
-}
-
-// ============================================================================
-// SetOrWarn：L1 写入失败不得被静默吞掉
-// ============================================================================
-
-func TestPrefixCache_SetOrWarn_LogsOversizedEntry(t *testing.T) {
-	core, logs := observer.New(zap.WarnLevel)
-	logger := zap.New(core)
-
-	// freecache 最小容量 512KB，单条上限为容量的 1/1024 = 512 字节。
-	pc := &cache.PrefixCache{Cache: freecache.NewCache(512 * 1024), Prefix: "d:"}
-
-	pc.SetOrWarn(logger, []byte("small"), []byte("ok"), 60)
-	if logs.Len() != 0 {
-		t.Fatalf("small entry should not warn, got %d logs", logs.Len())
-	}
-
-	pc.SetOrWarn(logger, []byte("big"), make([]byte, 4096), 60)
-	if logs.Len() != 1 {
-		t.Fatalf("oversized entry should warn once, got %d logs", logs.Len())
-	}
-	if msg := logs.All()[0].Message; msg != "l1 cache set failed" {
-		t.Errorf("log message = %q", msg)
-	}
-
-	// logger 为 nil 时不得 panic
-	pc.SetOrWarn(nil, []byte("big2"), make([]byte, 4096), 60)
-}
-
-// TestDetailCacheTTLValues_FromConfig 覆盖 cfg 非 nil 分支。
 func TestDetailCacheTTLValues_FromConfig(t *testing.T) {
 	svc := &KnowPostDetailService{
 		cfg: &config.KnowPostConfig{
 			DetailCache: config.KnowPostDetailCacheConfig{
-				L1TTLSeconds: 11, NullTTLBase: 22, NullJitter: 33,
+				NullTTLBase: 22, NullJitter: 33,
 				L2TTLBase: 44, L2Jitter: 55,
-				TTLLow: 66, TTLMedium: 77, TTLHigh: 88,
+				TTLMedium: 77,
 			},
 		},
 	}
 	got := svc.detailCacheTTLValues()
 	want := detailCacheParams{
-		l1TTL: 11, nullBase: 22, nullJitter: 33,
+		nullBase: 22, nullJitter: 33,
 		l2Base: 44, l2Jitter: 55,
 		ttlMedium: 77,
 	}
@@ -947,8 +606,35 @@ func TestDetailCacheTTLValues_DefaultsMatchConfigSection(t *testing.T) {
 	section.ApplyDefaults()
 
 	got := (&KnowPostDetailService{}).detailCacheTTLValues()
-	if got.l1TTL != section.L1TTLSeconds || got.nullBase != section.NullTTLBase ||
+	if got.nullBase != section.NullTTLBase ||
 		got.l2Base != section.L2TTLBase || got.ttlMedium != section.TTLMedium {
 		t.Errorf("nil-cfg fallback %+v diverged from config section defaults %+v", got, section)
+	}
+}
+
+func TestHomeFeedUsesCurrentRelationsAndCompositeCursor(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	repo := NewKnowPostRepository(sqlx.NewDb(db, "sqlmock"))
+	svc := NewKnowPostFeedService(repo, nil, nil, nil, zap.NewNop(), nil)
+	at := time.Unix(1800000000, 0).In(time.Local)
+	columns := []string{"id", "title", "description", "img_urls", "tags", "publish_time", "author_avatar", "author_nickname", "author_tag_json"}
+	query := "FROM following f JOIN know_posts p ON p.creator_id = f.to_user_id JOIN users u ON u.id = p.creator_id WHERE f.from_user_id = . AND f.rel_status = 1 AND p.status = . AND p.visible IN"
+	mock.ExpectQuery(query).WithArgs(42, "published", "public", "followers", 2).WillReturnRows(
+		sqlmock.NewRows(columns).AddRow(5, nil, nil, nil, nil, at, nil, "author", nil).AddRow(4, nil, nil, nil, nil, at, nil, "author", nil))
+	page, err := svc.GetHomeFeed(context.Background(), 42, "", 1)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "5" || page.NextCursor != "t:1800000000:5" || !page.HasMore {
+		t.Fatalf("first page = %+v, err = %v", page, err)
+	}
+	mock.ExpectQuery(query).WithArgs(42, "published", "public", "followers", at.Format(time.DateTime), at.Format(time.DateTime), 5, 2).WillReturnRows(sqlmock.NewRows(columns))
+	page, err = svc.GetHomeFeed(context.Background(), 42, page.NextCursor, 1)
+	if err != nil || len(page.Items) != 0 || page.HasMore {
+		t.Fatalf("second page = %+v, err = %v", page, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
