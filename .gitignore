@@ -25,7 +25,7 @@ config/config-local.yaml
 *.key
 coverage.out
 frontend/.git.embedded-backup/
-server
+/server
 nul
 # Linux: dotfile settings
 .vscode/
