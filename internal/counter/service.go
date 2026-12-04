@@ -16,6 +16,7 @@ const defaultMaxChunk = uint64(128)
 // CounterService 提供原子化的计数开关操作。
 type CounterService struct {
 	redis              *redis.Client
+	atomicInteractions bool
 	producer           CounterEventPublisher
 	rebuildLockOptions redislock.Options
 	failureRecorder    CounterFailureRecorder
@@ -64,6 +65,9 @@ func NewCounterService(
 		likersMaxChunk:     likersMaxChunk(cfg),
 	}
 }
+
+// UseAtomicInteractions enables the Redis-only write path before serving requests.
+func (s *CounterService) UseAtomicInteractions() { s.atomicInteractions = true }
 
 func backoffConfig(cfg *config.CounterConfig) *config.BackoffConfig {
 	if cfg != nil {

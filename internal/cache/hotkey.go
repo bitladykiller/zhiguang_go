@@ -110,12 +110,6 @@ func NewHotKeyDetector(cfg *config.HotKeyConfig, redisClient *redis.Client, logg
 }
 
 // Run 启动后台 flush goroutine，使用给定的 ctx 控制生命周期（**非阻塞**）。
-//
-// ctx 通常来自服务启动时的 root context，当 ctx 被取消时，flush goroutine 会退出。
-//
-// 注意：本方法立即返回，调用方无法感知 flush 循环何时真正结束。
-// 若调用方需要在停机时等待 flush 收尾（例如作为 server.BackgroundRunner），
-// 应改用 RunUntilDone。
 func (d *HotKeyDetector) Run(ctx context.Context) {
 	d.startOnce.Do(func() {
 		go d.flushLoop(ctx)
@@ -123,17 +117,6 @@ func (d *HotKeyDetector) Run(ctx context.Context) {
 }
 
 // RunUntilDone 在**当前 goroutine** 内运行 flush 循环，直到 ctx 被取消才返回。
-//
-// WHY 需要一个阻塞版本：
-//
-//	server.BackgroundRunner 的契约是「Start 阻塞至该任务生命周期结束」，
-//	上层据此用 WaitGroup 判断后台任务是否已排空。
-//	若 Start 内部只是 go 一个 goroutine 就返回，WaitGroup 会立刻计数归零，
-//	waitBackgroundRunners 报告的「后台任务已退出」就是个假信号——
-//	停机时最后一个窗口的本地计数会随进程一起消失。
-//
-// 返回前会执行一次最终 flush（用独立的短超时 context，因为此时 ctx 已取消），
-// 把最后一个窗口的计数落到 Redis。
 func (d *HotKeyDetector) RunUntilDone(ctx context.Context) {
 	d.startOnce.Do(func() {
 		d.flushLoop(ctx)
@@ -168,14 +151,6 @@ func (d *HotKeyDetector) Record(key string) {
 }
 
 // evictOldestLocked 在 buf 达到上限时腾出空间。持有 mu 锁时调用。
-//
-// 淘汰依据是每个键的**最近一次**访问所在的桶（newest），而非首次访问所在的桶：
-// 按 newest 淘汰才是 LRU 语义；按 oldest 淘汰会优先干掉「持续被访问、
-// 因而首次访问时间最早」的长热点键，恰好淘汰了最不该淘汰的一批。
-//
-// 复杂度：两趟 O(N) 扫描，不做排序。
-// 该方法在 Record() 的临界区内执行，而 Record() 位于每次缓存读的热路径上，
-// 原先的 O(N log N) 全量排序（N 默认上限 10 万）会在扩容瞬间造成明显的锁等待尖刺。
 func (d *HotKeyDetector) evictOldestLocked() {
 	if len(d.buf) == 0 {
 		return
@@ -315,12 +290,6 @@ func (d *HotKeyDetector) flushOnce(ctx context.Context) {
 }
 
 // staleBucketFields 返回本轮应从 Redis Hash 中删除的桶字段。
-//
-// 只删「刚滑出统计窗口」的那几个桶，而不是每轮重删整个历史区间：
-// 窗口是连续向前滑动的，每个桶在其滑出的那一轮被删一次即可。
-// slack 覆盖 flush 间隔大于桶长（或某轮 flush 因 Redis 抖动失败）时一次跨过多个桶的情况；
-// 即便仍有遗漏，statKey 自带 TTL，且 sumBucketsInWindow 会按桶号过滤，
-// 残留字段既不会撑爆内存也不会污染统计结果。
 func (d *HotKeyDetector) staleBucketFields(nowBucket int64) []string {
 	newestStale := nowBucket - int64(d.config.BucketCount)
 	if newestStale < 0 {
@@ -343,14 +312,6 @@ func (d *HotKeyDetector) staleBucketFields(nowBucket int64) []string {
 }
 
 // replaceLevels 用本轮窗口的统计结果整体替换等级缓存。
-//
-// WHY 整体替换而非增量合并：
-//
-//	levels 的键空间是「被访问过的缓存键」，在内容型业务里随内容总量线性增长且无上界。
-//	原实现只往里写、从不删除，长期运行等同于内存泄漏；
-//	同时，一个曾经上榜的键在降温后会永远保留旧等级，TTL 被无谓地持续延长。
-//	整体替换让 levels 的规模始终等于「上一轮窗口内实际被访问的键数」，
-//	既天然受 maxKeys 约束，也使降温的键自动退出热点集合。
 func (d *HotKeyDetector) replaceLevels(levels map[string]HotKeyLevel) {
 	if levels == nil {
 		levels = make(map[string]HotKeyLevel)
@@ -429,10 +390,6 @@ func (d *HotKeyDetector) TTLForPublic(ctx context.Context, baseTTL int, key stri
 }
 
 // TTLForPublicBatch 批量返回一组键按热度调整后的 TTL，返回值下标与 keys 一一对应。
-//
-// 与逐个调用 TTLForPublic 的区别在于 Redis 访问次数：
-// 本地等级缓存未命中的键会被合并成**一次** MGET，而不是每个键一次 EXISTS。
-// 列表类场景（一页 Feed 几十个条目）由此把 N 次串行往返压缩为至多 1 次。
 func (d *HotKeyDetector) TTLForPublicBatch(ctx context.Context, baseTTL int, keys []string) []int {
 	ttls := make([]int, len(keys))
 	if len(keys) == 0 {

@@ -8,13 +8,6 @@ import (
 )
 
 // QueryInt 从 Gin 查询参数中解析 int 值，缺失或非法时返回默认值。
-//
-// 参数：
-//   - c: Gin 上下文
-//   - key: 查询参数名
-//   - def: 默认值
-//
-// 返回值：解析成功返回整数值，失败返回 def。
 func QueryInt(c *gin.Context, key string, def int) int {
 	s := c.Query(key)
 	if s == "" {
@@ -28,13 +21,6 @@ func QueryInt(c *gin.Context, key string, def int) int {
 }
 
 // QueryUint64 从 Gin 查询参数中解析 uint64 值，缺失或非法时返回默认值。
-//
-// 参数：
-//   - c: Gin 上下文
-//   - key: 查询参数名
-//   - def: 默认值
-//
-// 返回值：解析成功返回 uint64 值，失败返回 def。
 func QueryUint64(c *gin.Context, key string, def uint64) uint64 {
 	s := c.Query(key)
 	if s == "" {

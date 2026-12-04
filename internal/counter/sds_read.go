@@ -26,6 +26,9 @@ func (s *CounterService) emptyCounts(metrics []string) map[string]int32 {
 
 // GetCounts 读取指定实体的 SDS 计数值（Hash 版本）。
 func (s *CounterService) GetCounts(ctx context.Context, entityType, entityID string, metrics []string) (map[string]int32, error) {
+	if s.atomicInteractions {
+		return s.readInteractionCounts(ctx, entityType, entityID, metrics)
+	}
 	sdsKey := SdsKey(entityType, entityID)
 
 	if len(metrics) == 0 {
@@ -153,6 +156,10 @@ func (s *CounterService) IsLikedAndFaved(ctx context.Context, userID uint64, ent
 func (s *CounterService) GetCountsBatch(ctx context.Context, entityType string, entityIDs, metrics []string) (map[string]map[string]int32, error) {
 	if len(entityIDs) == 0 {
 		return nil, nil
+	}
+
+	if s.atomicInteractions {
+		return s.readInteractionCountsBatch(ctx, entityType, entityIDs, metrics)
 	}
 
 	pipe := s.redis.Pipeline()

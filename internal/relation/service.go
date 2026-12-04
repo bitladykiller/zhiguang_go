@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 
-	"github.com/coocood/freecache"
 	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -39,17 +37,13 @@ redis.call('PEXPIRE', key, 60000)
 return 1
 `
 
-const bigVThreshold = 500
-
-// RelationService 实现带多级缓存的关注/取关能力。
+// RelationService 实现带Redis 缓存的关注/取关能力。
 type RelationService struct {
 	db             *sqlx.DB
 	redis          *redis.Client
 	repo           Repo
-	l1             *freecache.Cache
 	idGen          IDGenerator
 	logger         *zap.Logger
-	bigVThreshold  int64
 	tokenBucketCfg *config.RelationTokenBucketConfig
 	cfg            *config.RelationConfig
 	auditLog       AuditLogger
@@ -88,8 +82,8 @@ type IDGenerator interface {
 	NextID() uint64
 }
 
-// NewRelationService 创建一个带多级缓存的关系服务实例。
-func NewRelationService(db *sqlx.DB, rdb *redis.Client, cacheSize int, idGen IDGenerator, logger *zap.Logger, cfg *config.RelationConfig, auditLog AuditLogger) *RelationService {
+// NewRelationService 创建一个带Redis 缓存的关系服务实例。
+func NewRelationService(db *sqlx.DB, rdb *redis.Client, idGen IDGenerator, logger *zap.Logger, cfg *config.RelationConfig, auditLog AuditLogger) *RelationService {
 	if logger == nil {
 		logger = zap.L()
 	}
@@ -99,20 +93,13 @@ func NewRelationService(db *sqlx.DB, rdb *redis.Client, cacheSize int, idGen IDG
 		tokenBucketCfg = &cfg.TokenBucket
 	}
 
-	bigVThresh := int64(bigVThreshold)
-	if cfg != nil && cfg.BigVThreshold > 0 {
-		bigVThresh = int64(cfg.BigVThreshold)
-	}
-
 	return &RelationService{
 		db:             db,
 		redis:          rdb,
 		repo:           NewRelationRepository(db),
-		l1:             freecache.NewCache(cacheSize),
 		idGen:          idGen,
 		logger:         logger,
 		tokenBucketCfg: tokenBucketCfg,
-		bigVThreshold:  bigVThresh,
 		cfg:            cfg,
 		auditLog:       auditLog,
 	}
@@ -189,24 +176,6 @@ func (s *RelationService) FollowersCursor(ctx context.Context, userID uint64, li
 type listEntry struct {
 	UserID    uint64
 	CreatedAt int64
-}
-
-// l1KeyStr 生成 freecache（L1）的缓存键。
-func (s *RelationService) l1KeyStr(listType string, userID uint64) string {
-	return fmt.Sprintf("l1:%s:%d", listType, userID)
-}
-
-// toLongList 将 freecache 中的逗号分隔 ID 字符串解析为 uint64 切片。
-func (s *RelationService) toLongList(data string) []uint64 {
-	parts := strings.Split(data, ",")
-	result := make([]uint64, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if v, err := strconv.ParseUint(p, 10, 64); err == nil {
-			result = append(result, v)
-		}
-	}
-	return result
 }
 
 // toIDList 将 Redis ZRevRange 返回的成员列表转换为 uint64 切片。

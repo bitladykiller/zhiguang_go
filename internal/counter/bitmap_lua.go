@@ -25,39 +25,30 @@ import (
 //
 // 返回值：1=状态发生变化，0=无变化，-1=未知操作
 const toggleLua = `
-local bmKey = KEYS[1]
-local zKey = KEYS[2]
-local offset = tonumber(ARGV[1])
-local op = ARGV[2]
-local member = ARGV[3]
-local now = ARGV[4]
-local prev = redis.call('GETBIT', bmKey, offset)
-if op == 'add' then
-  if prev == 1 then return 0 end
-  redis.call('SETBIT', bmKey, offset, 1)
-  redis.call('ZADD', zKey, now, member)
-  return 1
-elseif op == 'remove' then
-  if prev == 0 then return 0 end
-  redis.call('SETBIT', bmKey, offset, 0)
-  redis.call('ZREM', zKey, member)
-  return 1
+local bitmap, index, counts = KEYS[1], KEYS[2], KEYS[3]
+local offset, op, member, timestamp, metric = unpack(ARGV)
+local prev = redis.call('GETBIT', bitmap, offset)
+local next = op == 'add' and 1 or 0
+if op ~= 'add' and op ~= 'remove' then return -1 end
+if prev == next then return 0 end
+local indexType = redis.call('TYPE', index).ok
+if indexType ~= 'none' and indexType ~= 'zset' then
+  return redis.error_reply('invalid interaction index')
 end
-return -1
+if counts then
+  local count = redis.call('HGET', counts, metric)
+  if count then redis.call('HINCRBY', counts, metric, next - prev) end
+  redis.call('HINCRBY', counts, '_revision', 1)
+end
+redis.call('SETBIT', bitmap, offset, next)
+if next == 1 then
+  redis.call('ZADD', index, timestamp, member)
+else
+  redis.call('ZREM', index, member)
+end
+return 1
 `
 
-// rateLimitLua 原子递增限流计数器并设置过期时间。
-//
-// 解决 INCR + 条件 EXPIRE 的竞态条件：
-//
-//	如果 INCR 和 EXPIRE 分开发送，两个并发请求都可能在 INCR 后看到 val > 1，
-//	从而都跳过 EXPIRE，导致限流键永不过期。
-//	Lua 脚本在 Redis 中原子执行，保证 INCR 和 EXPIRE 不可分割。
-//
-// KEYS[1]：限流键（rl:sds-rebuild:{entityType}:{entityID}）
-// ARGV[1]：过期时间（秒）
-//
-// 返回值：递增后的计数值
 const rateLimitLua = `
 local val = redis.call('INCR', KEYS[1])
 if val == 1 then

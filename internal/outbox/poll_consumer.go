@@ -36,16 +36,6 @@ type PollConsumer struct {
 }
 
 // NewPollConsumer 创建 outbox 轮询消费者实例。
-//
-// 参数：
-//   - db: 数据库连接池
-//   - topic: 要消费的 outbox 事件类型（如 "following"、"knowpost"）
-//   - handler: 行处理器，实现 RowHandler 接口
-//   - logger: 日志记录器，可为 nil
-//   - pollDelay: 轮询间隔，无事件时等待此时间后重试
-//   - batchSize: 每次轮询的最大行数
-//
-// 返回值：*PollConsumer
 func NewPollConsumer(db *sqlx.DB, topic string, handler RowHandler, logger *zap.Logger, pollDelay time.Duration, batchSize int) *PollConsumer {
 	if db == nil || handler == nil {
 		return nil

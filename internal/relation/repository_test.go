@@ -306,7 +306,7 @@ func TestListFollowingRows_Success(t *testing.T) {
 		AddRow(uint64(1), uint64(10), uint64(20), now).
 		AddRow(uint64(2), uint64(10), uint64(30), now)
 
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, from_user_id, to_user_id, created_at FROM following WHERE from_user_id = ? AND rel_status = 1 ORDER BY created_at DESC LIMIT ? OFFSET ?")).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, from_user_id, to_user_id, created_at FROM following WHERE from_user_id = ? AND rel_status = 1 ORDER BY created_at DESC, to_user_id DESC LIMIT ? OFFSET ?")).
 		WithArgs(uint64(10), 10, 0).
 		WillReturnRows(rows)
 
@@ -380,7 +380,7 @@ func TestListFollowerRows_Success(t *testing.T) {
 		AddRow(uint64(1), uint64(20), uint64(10), now).
 		AddRow(uint64(2), uint64(20), uint64(15), now)
 
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, to_user_id, from_user_id, created_at FROM follower WHERE to_user_id = ? AND rel_status = 1 ORDER BY created_at DESC LIMIT ? OFFSET ?")).
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, to_user_id, from_user_id, created_at FROM follower WHERE to_user_id = ? AND rel_status = 1 ORDER BY created_at DESC, from_user_id DESC LIMIT ? OFFSET ?")).
 		WithArgs(uint64(20), 10, 0).
 		WillReturnRows(rows)
 

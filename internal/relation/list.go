@@ -16,15 +16,8 @@ const (
 	listTypeFollowers = "followers"
 )
 
-// getListWithOffset 读取关注/粉丝列表，使用 offset 分页（三级缓存）。
+// getListWithOffset 读取关注/粉丝列表，使用 offset 分页（Redis 缓存）。
 func (s *RelationService) getListWithOffset(ctx context.Context, userID uint64, listType string, limit, offset int) ([]uint64, error) {
-	isBigV := s.isBigV(ctx, userID)
-	if isBigV {
-		if ids, ok := s.readOffsetFromL1(listType, userID, limit, offset); ok {
-			return ids, nil
-		}
-	}
-
 	zsetKey := s.zsetKey(listType, userID)
 	exists, exErr := s.redis.Exists(ctx, zsetKey).Result()
 	if exErr != nil {
@@ -38,38 +31,18 @@ func (s *RelationService) getListWithOffset(ctx context.Context, userID uint64, 
 		if !warmed {
 			return []uint64{}, nil
 		}
-		if isBigV {
-			s.fillL1(ctx, listType, userID)
-		}
+
 	}
 
 	members, err := s.redis.ZRevRange(ctx, zsetKey, int64(offset), int64(offset+limit-1)).Result()
-	if err == nil && len(members) > 0 {
+	if err == nil && len(members) >= limit {
 		return s.toIDList(members), nil
 	}
-	if s.cacheEndReached(ctx, zsetKey, offset) {
+	if len(members) == 0 && s.cacheEndReached(ctx, zsetKey, offset) {
 		return []uint64{}, nil
 	}
 
 	return s.readOffsetFromDB(ctx, listType, userID, limit, offset)
-}
-
-// readOffsetFromL1 尝试大 V 的 L1 本地缓存快路；ok=false 表示未命中或 offset 超出缓存长度。
-func (s *RelationService) readOffsetFromL1(listType string, userID uint64, limit, offset int) ([]uint64, bool) {
-	l1Key := s.l1KeyStr(listType, userID)
-	data, err := s.l1.Get([]byte(l1Key))
-	if err != nil {
-		return nil, false
-	}
-	ids := s.toLongList(string(data))
-	if offset >= len(ids) {
-		return nil, false
-	}
-	end := offset + limit
-	if end > len(ids) {
-		end = len(ids)
-	}
-	return ids[offset:end], true
 }
 
 // readOffsetFromDB 是 offset 分页的 DB 兜底：读前 offset+limit 条后在应用侧切窗口。
@@ -239,7 +212,6 @@ func (s *RelationService) readCursorPageFromZSet(ctx context.Context, zsetKey st
 	result := make([]uint64, 0, limit)
 	var lastScore int64
 	var lastUID uint64
-	curMember := strconv.FormatUint(cur.memberUID, 10)
 	for _, z := range zs {
 		member, ok := z.Member.(string)
 		if !ok {
@@ -252,7 +224,7 @@ func (s *RelationService) readCursorPageFromZSet(ctx context.Context, zsetKey st
 		scoreMs := int64(z.Score)
 		// 并列 score 的精确跳过：ZREVRANGEBYSCORE 对并列成员按 member 逆字典序输出，
 		// 与游标 member 做同序比较即可确定相对位置（含游标本身）。
-		if cur.set && !cur.legacy && scoreMs == cur.scoreMs && member >= curMember {
+		if cur.set && !cur.legacy && scoreMs == cur.scoreMs && uid >= cur.memberUID {
 			continue
 		}
 		result = append(result, uid)
@@ -291,8 +263,10 @@ func (s *RelationService) listFromDBBefore(ctx context.Context, listType string,
 }
 
 // zsetKey 生成 Redis ZSet 缓存键。
+func relationSnapshotMember(id uint64) string { return fmt.Sprintf("%020d", id) }
+
 func (s *RelationService) zsetKey(listType string, userID uint64) string {
-	return fmt.Sprintf("z:%s:%d", listType, userID)
+	return fmt.Sprintf("relation:snapshot:%s:%d", listType, userID)
 }
 
 // readFromDB 从数据库读取用户的关注/粉丝列表。

@@ -115,13 +115,6 @@ counter:
       max_ms: 30000
 
 cache:
-  l2:
-    public_cfg:
-      ttl_seconds: 15
-      max_size: 1000
-    mine_cfg:
-      ttl_seconds: 10
-      max_size: 1000
   hotkey:
     bucket_size_seconds: 6
     bucket_count: 10
@@ -148,7 +141,6 @@ llm:
     dimensions: 1536
 
 relation:
-  big_v_threshold: 500
   cache_ttl: 7200
   zset_warm_limit: 2000
   token_bucket:
@@ -162,18 +154,11 @@ relation:
     retry_interval_ms: 50
   invalidate_lock:
     wait_limit_ms: 2000
-  l1_cache:
-    ttl_seconds: 600
-    fill_limit: 500
   fallback:
     exhausted_ttl_minutes: 10
 
 knowpost:
   detail_cache:
-    # 版本号进程内短缓存秒数：0=默认 2 秒；负数=关闭（每次读 Redis）。
-    # 让 L1 命中真正零 Redis 往返；代价是跨实例写入最多延迟该秒数才切新键。
-    version_cache_ttl_seconds: 0
-    l1_ttl_seconds: 60
     null_ttl_base: 30
     null_jitter: 31
     l2_ttl_base: 60
@@ -188,20 +173,10 @@ knowpost:
     bloom_key: "cf:knowpost:ids"
   feed_cache:
     safe_size: 50
-    l1_ttl_seconds: 15
-    l2_id_list_ttl_base: 60
-    l2_id_list_jitter: 31
-    l2_has_more_ttl_base: 10
-    l2_has_more_jitter: 11
-    l2_item_ttl_base: 60
-    l2_item_jitter: 31
+    public_page_ttl_base: 10
+    public_page_jitter: 11
     l2_mine_ttl_base: 30
     l2_mine_jitter: 21
-    l1_mine_ttl_seconds: 30
-    extend_ttl_base: 60
-    ttl_low: 30
-    ttl_medium: 60
-    ttl_high: 300
 
 bootstrap:
   relation_outbox_interval_ms: 1000

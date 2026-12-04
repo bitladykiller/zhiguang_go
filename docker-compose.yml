@@ -117,7 +117,7 @@ services:
     container_name: zhiguang-redis
     restart: unless-stopped
     environment:
-      REDIS_ARGS: "--appendonly yes"
+      REDIS_ARGS: "--appendonly yes --appendfsync always"
     volumes:
       - redis_data:/data
     healthcheck:

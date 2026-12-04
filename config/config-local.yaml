@@ -121,13 +121,6 @@ counter:
       max_ms: 30000
 
 cache:
-  l2:
-    public_cfg:
-      ttl_seconds: 15
-      max_size: 1000
-    mine_cfg:
-      ttl_seconds: 10
-      max_size: 1000
   hotkey:
     bucket_size_seconds: 6
     bucket_count: 10

@@ -127,18 +127,6 @@ func (s *CounterService) nextMessageID() uint64 {
 }
 
 // ReplayFailedMessages 补偿重放 pending 状态的失败消息。
-//
-// 流程：
-//  1. 查询 pending 状态的失败记录
-//  2. 对每条记录，从位图重建 SDS 快照并写回 Redis
-//  3. 根据重建结果更新记录状态为 "recovered" 或 "failed"
-//
-// 参数:
-//   - ctx: context.Context，上下文
-//   - limit: int，单次处理上限
-//
-// 返回值:
-//   - error: 查询失败时返回错误；单条重建失败不中断，只更新状态
 func (s *CounterService) ReplayFailedMessages(ctx context.Context, limit int) error {
 	if s == nil || s.failureRecorder == nil {
 		return nil

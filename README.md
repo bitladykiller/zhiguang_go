@@ -8,7 +8,7 @@
 |------|------|
 | HTTP 框架 | Gin |
 | SQL 访问层 | sqlx |
-| 本地缓存 | freecache |
+| 共享缓存 | Redis |
 | Redis 客户端 | go-redis/v9 |
 | 消息队列 | segmentio/kafka-go |
 | 搜索引擎 | go-elasticsearch v8 |
@@ -245,11 +245,9 @@ docker compose build
 
 | Runner | 启动条件 | 职责 |
 |--------|----------|------|
-| `AggregationConsumer` | **始终启动**（依赖 Kafka reader） | 消费 `counter-events` 主题，内嵌 **dirty repairLoop** 从 Bitmap 修复 SDS |
 | `hotKeyRunner` | **始终启动** | HotKeyDetector 后台 flush 本地计数到 Redis |
-| `fanout.Consumer` | Kafka brokers 非空时启动 | 消费 `canal-outbox`，过滤 `KnowPostPublished` 后执行扩散 |
 | `canal.Bridge` | `canal.enabled=true` | 订阅 MySQL binlog，将 outbox 变更写入 `canal-outbox` topic |
-| `relationOutboxConsumer` | `canal.enabled=true` | 消费 `canal-outbox` 中关系类事件，投影 Redis ZSet + HIncrBy 用户计数 |
+| `relationOutboxConsumer` | `canal.enabled=true` | 消费 `canal-outbox` 中关系类事件，更新关注与粉丝计数 |
 | `searchOutboxConsumer` | `canal.enabled=true` 且 ES 可用 | 消费 `canal-outbox` 中知文类事件，回查 MySQL + 补计数后写入 ES |
 
 ## API 路由速查表
@@ -380,78 +378,24 @@ MySQL binlog -> Canal Server -> Kafka (canal-outbox) -> relation outbox consumer
 这样写侧扇出被配置阈值封死，读侧成本被「读者关注的大 V 数」封死，两者都不再随用户行为无界增长。
 事件与业务写入同事务，投递保证与搜索投影一致。
 
-### 计数器修复机制
+### 缓存与读路径
 
-计数系统采用 **Bitmap（位图） + SDS（结构化数据快照）** 双存储设计：
+- 知文详情只把公开且已发布的内容写入共享 Redis 缓存。Redis 未命中后才查 RedisBloom，随后加锁回源。作者私有内容直接从 MySQL 读取。
+- 公共 Feed 只缓存首页的公共视图，空页也可以命中。有效期由 `public_page_ttl_base` 和 `public_page_jitter` 配置，默认 10–20 秒。深页查 MySQL 并兼容页码。
+- 我的已发布使用 Redis 整页缓存。关注流在 MySQL 查询当前活跃关注关系与可见文章，按发布时间和 ID 分页。
+- 关系列表 ZSet 由 MySQL 预热，关注变更后失效。旧缓存键按原有效期淘汰。
 
-| 数据结构 | 作用 | Redis 键前缀 |
-|---------|------|------------|
-| Bitmap | 位图权威数据源，记录每个用户对每个实体的点赞/收藏状态 | `bm:{metric}:{entityType}:{entityID}:{chunk}` |
-| SDS | 位图的聚合快照（点赞数/收藏数），用于快速查询 | `cnt:{entityType}:{entityID}` |
-| Dirty Set | 标记 SDS 可能不一致的实体，触发修复 | `repair:counter:dirty` |
+### 互动计数与异步恢复
 
-**正常路径**：
+Redis Lua 一次更新 Bitmap、时间索引和计数。缺失计数从 Bitmap 重建。生产部署应为 Redis 保留持久卷与备份，Compose 使用 AOF 和 `appendfsync always`。切换时先停止旧应用写入，避免旧实例跳过新计数更新。
 
+Outbox 在处理成功或 MySQL 死信落库后提交 Kafka 位点。通过 `/health/runners` 和 `/metrics` 检查后台状态、处理错误及最近提交消息的延迟。Kafka 消费积压用消费者组 lag 判断。
+
+事件超出保留期时，可从 MySQL 为搜索生成独立索引。全量重建期间暂停内容写入，核对新索引后再切换服务配置。
+
+```sh
+go run ./cmd/rebuild-search -config config/config-local.yaml -index knowposts_rebuild -batch 250
 ```
-用户点赞 -> Lua toggle 位图 -> 发布 CounterEvent 到 Kafka counter-events
-                              -> AggregationConsumer 批量聚合
-                              -> flush delta 到 cnt:* SDS
-```
-
-**异常修复路径**：
-
-- 当 Kafka 发布失败或 flush/commit 失败时，实体被加入 **Dirty Set**，并尽量写入 MySQL `counter_failed_messages`
-- **Repair Loop** 挂在 **AggregationConsumer 同进程**，`repair.Enabled` 时周期扫描 Dirty Set：
-  1. 尝试获取全局 leader 锁 `lock:counter:repair`（避免多实例同时修复）
-  2. 对每个 Dirty Member 从位图 BITCOUNT 重建绝对值并覆盖 SDS
-  3. 失败时按策略退避/限流
-- 失败表另有 `ReplayFailedMessages` 可对 pending 记录做绝对值重建
-
-**水位线幂等**：
-
-- Kafka 消费者的每个 partition 通过 Redis 键 `counter:applied-offset:{groupID}:{topic}:{partition}` 记录已应用的 offset
-- 同一批消息内用 Lua 脚本 `applyPartitionBatchLua` 原子执行：
-  - 跳过 offset <= 已水位线的消息
-  - 检测 offset 连续性（不允许空洞）
-  - 只有所有校验通过后才写入 cnt:*
-- 这保证了多实例并发消费时不会重复应用同一条消息
-
-### 热 Key 检测
-
-知文缓存系统（`knowpost` 模块）采用三级缓存 + 热 Key 自动延长机制：
-
-| 缓存层级 | 实现 | 默认 TTL（可在 `knowpost.feed_cache` / `knowpost.detail_cache` 调整） |
-|---------|------|---------|
-| L1 | freecache（进程内，约 50ns 响应） | 公共 Feed 15s，我的 Feed 30s，详情 60s |
-| L2 | Redis（Feed 为碎片缓存，详情为整页） | ID 列表 60s+jitter，条目碎片 60s+jitter，详情 60s+jitter |
-| L3 | MySQL（权威数据源） | — |
-
-**详情读路径的 L1 已能真正零 Redis IO**：缓存键里编码了版本号，因此「读 L1」必须先「知道版本号」。
-早期实现每次都去 Redis 取版本号，导致 L1 命中也要付一次网络往返，进程内缓存名存实亡
-（再加上前置的 Bloom 查询与每次命中都执行的 TTL 延长 Lua，一次 L1 命中要 3 次 Redis 往返）。
-现在版本号有进程内短缓存（`knowpost.detail_cache.version_cache_ttl_seconds`，默认 2 秒，设为负数可关闭），
-Bloom 检查移到 L1/L2 都未命中之后（命中即证明存在，且扫号攻击的成本完全不变），
-冷键跳过 TTL 延长。
-
-**L1 公共 Feed 缓存只存「公共视图」**：`feed:public:{size}:{page}:v{layout}:{version}` 这个键不含用户 ID，是全体用户共享的一份数据。因此缓存中**不得**包含 `liked` / `faved` 这类用户维度字段——它们由 `withUserState` 在每次读出后即时叠加。若把某个用户的状态写进共享缓存，后续命中该键的其他用户就会读到别人的点赞收藏状态。
-
-**HotKeyDetector 工作原理**（`internal/cache/hotkey.go`）：
-
-- 每次访问只递增**进程内**计数（零 Redis IO），按 `bucket_size_seconds`（默认 6s）分桶。
-- 每 `flush_interval_seconds`（默认 6s）批量汇总到 Redis Hash `hotwin:{cacheKey}`，field 为桶编号、value 为该桶计数，实现跨实例聚合。
-- 定级时对最近 `bucket_count`（默认 10，即 60s 窗口）个桶求和，按三级阈值判定，并把达标的键写入标记 `hotkey:active:{cacheKey}`（TTL `hot_mark_ttl_seconds`）：
-
-  | 等级 | 阈值配置 | TTL 增量配置 |
-  |------|---------|-------------|
-  | LOW | `level_low` | `extend_low_seconds` |
-  | MEDIUM | `level_medium` | `extend_medium_seconds` |
-  | HIGH | `level_high` | `extend_high_seconds` |
-
-  注意增量是**在基准 TTL 之上相加**（`baseTTL + extendXxxSeconds`），不是「延长到某个固定值」。
-
-- TTL 延长统一走 Lua 脚本，语义为**只增不减**（仅当键存在且当前 TTL 小于目标值才 EXPIRE），多实例并发延长不会互相把 TTL 改短。
-- 热度等级缓存（`levels`）**按窗口整体重建**而非累加：每轮 flush 用本轮观测结果整体替换，本轮无流量则清空。这样既让降温的键自动退出热点集合，也使其规模始终受 `max_local_keys` 约束，不会随内容总量无上界增长。
-- 列表场景使用 `TTLForPublicBatch` 批量定级：本地等级缓存未命中的键合并为**一次** MGET，TTL 延长合并为**一次** EVAL，整页无热点时零 Redis 往返。避免逐条 `EXISTS + EVAL` 在 L1 命中路径上产生上百次串行往返。
 
 ### 点赞者列表（`internal/counter/likers.go`）
 
@@ -511,12 +455,9 @@ flowchart TB
     R --> T[(Elasticsearch)]
     S --> N
 
-    H --> U[Kafka counter-events]
-    U --> V[计数聚合消费者]
-    V --> N
 ```
 
-HTTP 主链路只做强相关业务写入，搜索索引、关系缓存、Feed 扩散等派生数据通过 outbox + Canal + Kafka 异步同步。MySQL 保存强一致真值，Redis 和 ES 只做缓存或投影，出了问题可以回源或重建。
+HTTP 主链路只做强相关业务写入，搜索索引和关系计数通过 Outbox、Canal 和 Kafka 更新。MySQL 保存知文和关系，Redis Bitmap 保存互动状态。
 
 ### 一次请求的通用生命周期
 
@@ -549,9 +490,9 @@ sequenceDiagram
 | 数据 | 真值位置 | 派生 / 缓存位置 | 为什么这样分 |
 |------|----------|-----------------|--------------|
 | 用户资料 | MySQL `users` | Redis token / 当前用户响应 | 用户信息需要持久化和唯一约束 |
-| 知文内容 | MySQL `know_posts` | freecache、Redis、ES | 内容以 MySQL 为准，缓存和搜索可重建 |
+| 知文内容 | MySQL `know_posts` | Redis、Elasticsearch | 内容以 MySQL 为准，缓存和搜索可重建 |
 | 关注关系 | MySQL `following` / `follower` | Redis ZSet | 双表保证双向查询，ZSet 提高列表读取速度 |
-| 点赞收藏状态 | Redis Bitmap | Redis Hash `cnt:*` | Bitmap 是用户状态真值，Hash 是计数快照 |
+| 点赞收藏状态 | Redis Bitmap | Redis Hash `interaction:counts:*` | Bitmap 是用户状态真值，Hash 是计数快照 |
 | 搜索索引 | MySQL 回查生成 | Elasticsearch | ES 只服务检索，不作为业务真值 |
 | 异步事件 | MySQL `outbox` | Kafka topic | 事件和业务写入同事务，消息链路可恢复 |
 
@@ -573,7 +514,7 @@ flowchart TD
     J --> K[提交事务]
     K --> L[失效详情和 Feed 缓存]
     L --> M[Canal 捕获 outbox 变更]
-    M --> N[Kafka 投递给搜索 / 关系 / Feed 下游]
+    M --> N[Kafka 投递给下游消费者]
 ```
 
 设计点：内容写库和 outbox 同事务，避免“内容发布成功但搜索永远搜不到”；缓存失效使用版本号和碎片失效，避免多实例本地缓存广播复杂度。
@@ -582,44 +523,20 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[请求详情] --> B{CF.EXISTS}
-    B -->|一定不存在| C[直接 404]
-    B -->|可能存在或故障放行| D{L1 freecache}
-    D -->|命中| E[解析详情]
-    D -->|未命中| F{L2 Redis}
-    F -->|NULL| C
-    F -->|命中| G[回写 L1]
-    F -->|未命中| H[抢 Redis 分布式锁]
-    H --> I[double check Redis]
-    I -->|已回填| G
-    I -->|仍未命中| J[MySQL 回源]
-    J -->|不存在| K[写 NULL 哨兵]
-    J -->|存在| L[写 Redis 和 L1]
-    E --> M[补齐实时计数和用户态]
-    G --> M
-    L --> M
-    M --> N[返回详情]
+    A[详情请求] --> B{Redis 版本化缓存}
+    B -->|命中公开详情| F[补用户态]
+    B -->|命中空值| Z[404]
+    B -->|未命中| C[存在性过滤]
+    C -->|可能存在或降级| D[锁内回源 MySQL]
+    C -->|不存在| Z
+    D -->|公开已发布| E[回填 Redis]
+    D -->|作者有权读取| F
+    E --> F
 ```
-
-设计点：RedisBloom CF.* 拦恶意扫号且软删 CF.DEL，NULL 缓存兜住误判与模块缺失边界，分布式锁防击穿，liked/faved 用户态数据后置查询，避免把个人状态写入共享缓存。
 
 #### 点赞 / 收藏
 
-```mermaid
-flowchart TD
-    A[用户点赞] --> B[定位 Bitmap 分片和 bit offset]
-    B --> C[Lua 原子切换状态]
-    C --> D{状态是否变化}
-    D -->|否| E[返回 changed=false]
-    D -->|是| F[构造 CounterEvent]
-    F --> G[写 Kafka counter-events]
-    G -->|成功| H[异步消费者批量折叠到 cnt Hash]
-    G -->|失败| I[记录失败并标记 dirty]
-    H --> J[读侧直接查 cnt:*]
-    I --> K[repair loop 从 Bitmap 重建 SDS]
-```
-
-设计点：Bitmap 保存“谁点过”的状态真值，计数 Hash 是派生快照。即使 Kafka 或聚合失败，也可以从 Bitmap 重新计算绝对值修复。
+Bitmap 保存用户互动状态，ZSet 保存时间序，Hash 保存计数。Lua 用状态是否变化决定是否更新索引和计数。
 
 #### 关注 / 取关
 
@@ -632,7 +549,6 @@ flowchart TD
     E --> F[提交后删除相关缓存]
     F --> G[Canal -> Kafka]
     G --> H[Relation Consumer]
-    H --> I[更新 Redis ZSet 关注 / 粉丝投影]
     H --> J[更新用户关注数 / 粉丝数]
 ```
 

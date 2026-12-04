@@ -1,7 +1,7 @@
 // Package relation 实现社交关系图能力：
 // 包括关注/取关、基于令牌桶的限流、基于事务 outbox 的异步扩散
 // （粉丝反向索引表与缓存失效），以及多级缓存
-// （BigV 用户使用 L1 freecache，L2 为 Redis ZSet，L3 为 MySQL）。
+// （Redis ZSet 缓存与 MySQL 回源）。
 //
 // 数据结构说明：
 //   - following（正向索引表）：from_user_id → to_user_id，表示关注关系。

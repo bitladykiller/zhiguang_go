@@ -28,12 +28,6 @@ type KnowPostRepository struct {
 }
 
 // NewKnowPostRepository 创建 KnowPostRepository 实例。
-//
-// 参数:
-//   - db: sqlx.ExtContext，支持 *sqlx.DB 或 *sqlx.Tx
-//
-// 返回值:
-//   - *KnowPostRepository: 已初始化的仓储实例
 func NewKnowPostRepository(db sqlx.ExtContext) *KnowPostRepository {
 	return &KnowPostRepository{db: db}
 }
@@ -215,10 +209,6 @@ func (r *KnowPostRepository) FindByIDs(ctx context.Context, ids []uint64) ([]Kno
 }
 
 // FindFeedRowsByIDs 按 ID 批量取 Feed 行，可见性档位由调用方按场景给定。
-//
-// WHY 需要档位参数：公共 Feed 只应含 public；而**关注流**按定义只包含
-// 「我关注的作者」，followers-only 内容对关注者应当可见——
-// 早期关注流复用 public-only 的查询，该可见性等级对粉丝也形同虚设。
 func (r *KnowPostRepository) FindFeedRowsByIDs(ctx context.Context, ids []uint64, visibilities []KnowPostVisibility) ([]KnowPostFeedRow, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -270,13 +260,39 @@ SELECT
 FROM know_posts
 LEFT JOIN users ON know_posts.creator_id = users.id
 WHERE know_posts.status = ? AND know_posts.visible = ?
-ORDER BY know_posts.publish_time DESC
+ORDER BY know_posts.publish_time DESC, know_posts.id DESC
 LIMIT ? OFFSET ?
 `, KnowPostStatusPublished, KnowPostVisibilityPublic, limit, offset)
 	if err != nil {
 		return rows, fmt.Errorf("list feed public: %w", err)
 	}
 	return rows, nil
+}
+
+type homeFeedRow struct {
+	KnowPostFeedRow
+	PublishTime time.Time `db:"publish_time"`
+}
+
+func (r *KnowPostRepository) ListHomeFeed(ctx context.Context, userID uint64, before time.Time, beforeID uint64, limit int) ([]homeFeedRow, error) {
+	query := `
+SELECT p.id, p.title, p.description, p.img_urls, p.tags, p.publish_time,
+       u.avatar AS author_avatar, u.nickname AS author_nickname, u.tags_json AS author_tag_json
+FROM following f
+JOIN know_posts p ON p.creator_id = f.to_user_id
+JOIN users u ON u.id = p.creator_id
+WHERE f.from_user_id = ? AND f.rel_status = 1
+  AND p.status = ? AND p.visible IN (?, ?) AND p.publish_time IS NOT NULL`
+	args := []any{userID, KnowPostStatusPublished, KnowPostVisibilityPublic, KnowPostVisibilityFollowers}
+	if !before.IsZero() {
+		query += " AND (p.publish_time < ? OR (p.publish_time = ? AND p.id < ?))"
+		args = append(args, before.In(time.Local).Format(time.DateTime), before.In(time.Local).Format(time.DateTime), beforeID)
+	}
+	query += " ORDER BY p.publish_time DESC, p.id DESC LIMIT ?"
+	args = append(args, limit)
+	var rows []homeFeedRow
+	err := sqlx.SelectContext(ctx, r.db, &rows, query, args...)
+	return rows, err
 }
 
 // ListIDsForBloom 按 id 游标扫描未删除知文 ID，供详情 Bloom 预热。

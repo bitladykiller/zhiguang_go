@@ -24,15 +24,6 @@ import (
 )
 
 // rebuildSds 从位图重建 SDS 计数。
-//
-// 重建流程（带退避 + 限流 + 分布式锁保护）：
-//  1. 检查是否处于退避期（inBackoff），如果是则拒绝重建。
-//  2. 检查是否超过限流水位（allowedByRateLimiter），否则提升退避等级并拒绝。
-//  3. 通过 Redis 看门狗分布式锁获取重建权限，防止多实例同时重建同一 SDS。
-//     抢到锁后会再次 double-check SDS，避免前一个实例刚刚重建成功时重复查位图。
-//  4. 遍历所有指标，对每个指标调用 bitCountShards 汇总所有位图片段的 BITCOUNT 值。
-//  5. 将汇总结果写入 SDS 字节数组并写回 Redis。
-//  6. 释放锁并重置退避状态。
 func (s *CounterService) rebuildSds(ctx context.Context, entityType, entityID string) (map[string]int32, error) {
 	sdsKey := SdsKey(entityType, entityID)
 

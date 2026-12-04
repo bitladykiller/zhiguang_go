@@ -105,17 +105,6 @@ func (c timelineCursor) after(e TimelineEntry) bool {
 const tieSlack = 16
 
 // HomeTimeline 返回读者的首页信息流（关注流），游标分页。
-//
-// 归并两路来源：
-//
-//	推路：timeline:{userID}        —— 普通作者发帖时已推送进来
-//	拉路：authorbox:{celebID} × N  —— 读者关注的每个大 V 的发件箱
-//
-// 深度上限：整个信息流最多可翻 TimelineMaxItems 条（收件箱的保留长度），
-// 这是信息流产品的通行做法；更早的内容走作者主页。
-//
-// 拉路失败降级为只返回推路结果：大 V 内容缺失是可感知的体验降级，
-// 但远好于整个首页不可用。
 func (r *TimelineReader) HomeTimeline(ctx context.Context, userID uint64, cursor string, limit int) ([]TimelineEntry, string, bool, error) {
 	if r == nil || r.redisClient == nil {
 		return nil, "", false, nil
@@ -230,14 +219,6 @@ const followingScanPageSize = 500
 const followingScanMaxPages = 40
 
 // followedCelebrities 返回读者关注对象中的大 V，最多 MaxPullAuthors 个。
-//
-// **扫描覆盖全部关注列表**。早期实现的循环条件在收集到 MaxPullAuthors 个
-// *关注对象*（而非大 V）后就停止，实际只检查了最近关注的一页——
-// 关注超过 500 人且大 V 是早年关注的用户，那些大 V 的内容会从首页凭空消失。
-// MaxPullAuthors 只应约束**产出**（要拉多少个大 V），不应约束**扫描范围**。
-//
-// 数据源覆盖：relation 的游标接口在 ZSet 页取不满时会按复合边界回落 DB 续读，
-// 因此本扫描不再受其预热上限（ZSetWarmLimit=2000）约束，可达全量关注列表。
 func (r *TimelineReader) followedCelebrities(ctx context.Context, userID uint64) ([]uint64, error) {
 	if r.celebrities == nil || r.followingLister == nil {
 		return nil, nil

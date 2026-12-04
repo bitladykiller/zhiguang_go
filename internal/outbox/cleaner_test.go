@@ -104,8 +104,8 @@ func TestDeadLetterRepository_Create(t *testing.T) {
 
 	// nil 仓储 / nil db 安全
 	var nilRepo *DeadLetterRepository
-	if err := nilRepo.Create(context.Background(), "t", "k", nil, nil); err != nil {
-		t.Fatalf("nil repo: %v", err)
+	if err := nilRepo.Create(context.Background(), "t", "k", nil, nil); err == nil {
+		t.Fatal("nil repository must reject dead-letter writes")
 	}
 	if NewDeadLetterRepository(nil) != nil {
 		t.Fatal("nil db should yield nil repository")

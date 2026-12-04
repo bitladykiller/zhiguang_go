@@ -37,7 +37,7 @@ func NewDeadLetterRepository(db *sqlx.DB) *DeadLetterRepository {
 // Create 实现 FailedMessageRecorder。
 func (r *DeadLetterRepository) Create(ctx context.Context, topic string, messageKey string, payload []byte, cause error) error {
 	if r == nil || r.db == nil {
-		return nil
+		return fmt.Errorf("outbox dead-letter database is unavailable")
 	}
 	errMsg := ""
 	if cause != nil {

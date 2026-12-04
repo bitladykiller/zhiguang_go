@@ -110,10 +110,6 @@ func parseLikersCursor(raw string) (likersCursor, error) {
 // ── 读取入口 ─────────────────────────────────────────────────────────────────
 
 // GetLikers 返回指定实体的点赞/收藏用户列表（游标分页）。
-//
-// 主路径：likers ZSet 按点赞时间倒序（产品期望的「最近在前」）。
-// 回退路径：ZSet 不存在（该实体的互动早于本索引上线、尚未重建）时，
-// 退回位图扫描——顺序退化为按 userID，游标带 "u:" 前缀保持路径内自洽。
 func (s *CounterService) GetLikers(ctx context.Context, entityType string, entityID uint64, metric string, cursor string, limit int) (*LikersResponse, error) {
 	limit = clampLikersLimit(limit)
 	cur, err := parseLikersCursor(cursor)
@@ -162,17 +158,6 @@ func clampLikersLimit(limit int) int {
 }
 
 // readLikersByTime 从时间序 ZSet 读一页。返回 items==nil 表示索引不存在（调用方回退）。
-//
-// 续页定位分两级：
-//
-//  1. **rank 快路**：游标成员仍在 ZSet 时，ZREVRANK 拿全局排名后按排名区间取下一页——
-//     与并列规模完全无关。这是必须的：score 区间 + 固定并列冗余的方案在
-//     「海量同 score」下会失效——第 k 页要跳过 k×limit 个并列成员，而固定冗余
-//     只能覆盖十几个，翻几页后整页都是已见成员、被误判为翻尽提前终止。
-//     离线重建的历史数据 score 统一为 0，正是海量并列的现实来源。
-//  2. **score 慢路**：游标成员已被删（unlike）时 rank 不可得，退回
-//     包含式上界 + (score, member) 应用侧跳过；此时并列冗余仅需覆盖
-//     自然场景（同秒点赞十几人），足够。
 func (s *CounterService) readLikersByTime(ctx context.Context, zkey string, cur likersCursor, limit int) ([]LikerItem, bool, error) {
 	if cur.byTime {
 		if items, hasMore, handled, err := s.readLikersByRank(ctx, zkey, cur, limit); handled {
@@ -241,10 +226,6 @@ func (s *CounterService) readLikersByScore(ctx context.Context, zkey string, cur
 
 // filterLikerPage 把 ZSet 原始条目转为一页点赞者：解析成员、执行游标的
 // (score, member) 应用侧跳过、截断到 limit 并判定 hasMore。
-//
-// 跳过规则：游标本身及同 score 下「排在游标之前」的成员都要略过。
-// ZREVRANGEBYSCORE 对并列 score 按 member 逆字典序输出，
-// 与游标 member 比较即可确定相对位置。
 func filterLikerPage(zs []redis.Z, cur likersCursor, limit int) ([]LikerItem, bool) {
 	items := make([]LikerItem, 0, limit+1)
 	for _, z := range zs {
@@ -282,10 +263,6 @@ func filterLikerPage(zs []redis.Z, cur likersCursor, limit int) ([]LikerItem, bo
 const chunkFetchBatch = 16
 
 // scanBitmapForLikers 从点赞位图扫描一页点赞者（按 userID 升序）。
-//
-// 仅作为时间序 ZSet 缺失时的回退：位图无法按时间枚举，顺序退化为 userID。
-// 扫描要点（游标定位起始分片、整字节跳过、分片批量取回、故障不伪装成空结果）
-// 与位序约定（SETBIT 大端）见各辅助函数注释。
 func (s *CounterService) scanBitmapForLikers(ctx context.Context, entityType string, entityID uint64, prefix string, cursorUID uint64, limit int) (*LikersResponse, error) {
 	cacheKey := likersScanCacheKey(entityType, entityID, prefix)
 
@@ -439,10 +416,6 @@ func (s *CounterService) fetchLikerBitmapChunks(ctx context.Context, entityType 
 }
 
 // appendLikersFromChunk 从单个位图分片解出点赞者（cursor 严格大于语义）。
-//
-// 位序必须与 Redis SETBIT 一致（大端：offset 0 是每字节最高位 0x80）。
-// 早期实现用小端 `1<<bit` 解码，每字节内位置被镜像翻转，
-// GetLikers 返回过成体系的错误用户 ID（给 100 点赞显示成 99）。
 func appendLikersFromChunk(items []LikerItem, bmStr string, chunk, cursor uint64, need int) []LikerItem {
 	var firstOffset uint64
 	if chunk == cursor/ChunkSize {
@@ -506,16 +479,6 @@ func packLikerPage(zs []redis.Z, limit int) ([]LikerItem, bool, error) {
 }
 
 // RebuildLikersTimeIndex 从位图离线重建某实体某指标的时间序索引。
-//
-// 用途：时间序 ZSet 随 toggle Lua 只对**新互动**生效；上线前的历史点赞
-// 只存在于位图，列表只能走回退路径（userID 序）。本方法全量扫描位图，
-// 把历史成员以 **score=0** 批量写入 ZSet——0 表示"时间不可考"，
-// 时间倒序下自然排在所有真实时间之后（最旧），语义诚实。
-//
-// 写入用 ZADD NX：绝不覆盖 toggle 已写入的真实时间戳（重建期间的新点赞优先）。
-// 深翻页遇到海量 score=0 并列由 rank 快路保证正确（见 readLikersByTime）。
-//
-// 幂等：可重复执行；返回本次新写入的成员数。
 func (s *CounterService) RebuildLikersTimeIndex(ctx context.Context, entityType string, entityID uint64, metric string) (int64, error) {
 	prefix := prefixLike
 	if metric == metricFavorite || metric == prefixFav {

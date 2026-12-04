@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/zhiguang/app/pkg/contextutil"
+	"github.com/zhiguang/app/pkg/metrics"
 )
 
 // Row 是从 CanalEnvelope 中提取出的单条 outbox 行，已解析关键字段。
@@ -53,6 +54,12 @@ type FailedMessageRecorder interface {
 	Create(ctx context.Context, topic string, messageKey string, payload []byte, cause error) error
 }
 
+type messageReader interface {
+	FetchMessage(context.Context) (kafka.Message, error)
+	CommitMessages(context.Context, ...kafka.Message) error
+	Close() error
+}
+
 // Consumer 是 outbox 消费端的通用框架。
 //
 // 封装了完整的消费循环：拉取消息 → 解析 CanalEnvelope → 提取行 →
@@ -68,22 +75,16 @@ type FailedMessageRecorder interface {
 //	consumer.SetFailedMessageRecorder(recorder)
 //	go consumer.Start(ctx)
 type Consumer struct {
-	reader          *kafka.Reader
+	reader          messageReader
 	handler         RowHandler
 	logger          *zap.Logger
 	failureRecorder FailedMessageRecorder
+	groupID         string
 	maxRetries      int
 	retryDelay      time.Duration
 }
 
 // NewConsumer 创建 outbox 消费者实例。
-//
-// 参数：
-//   - reader: Kafka Reader，已配置好 topic 和 consumer group
-//   - handler: 行处理器，实现 RowHandler 接口
-//   - logger: 日志记录器，可为 nil
-//
-// 返回值：*Consumer，reader 或 handler 为 nil 时返回 nil
 func NewConsumer(reader *kafka.Reader, handler RowHandler, logger *zap.Logger) *Consumer {
 	if reader == nil || handler == nil {
 		return nil
@@ -103,15 +104,8 @@ func (c *Consumer) SetFailedMessageRecorder(recorder FailedMessageRecorder) {
 }
 
 // Start 启动消费循环，阻塞直到 ctx 取消。
-//
-// 消费流程：
-//  1. FetchMessage 拉取消息
-//  2. 解析 CanalEnvelope JSON
-//  3. 提取 outbox 行（过滤非 outbox 表、非 INSERT/UPDATE 的变更）
-//  4. 逐行调用 handler.HandleRow
-//  5. 全部行处理成功后 CommitMessages
-//  6. 如果处理失败，重试最多 3 次；耗尽后将消息写入死信记录并 CommitMessages 跳过
-//  7. 任何步骤失败都等待 1 秒后重试
+func (c *Consumer) String() string { return c.groupID }
+
 func (c *Consumer) Start(ctx context.Context) {
 	if c == nil {
 		return
@@ -131,25 +125,42 @@ func (c *Consumer) Start(ctx context.Context) {
 			continue
 		}
 
-		if err := c.handleMessageWithRetry(ctx, msg); err != nil {
-			c.logger.Warn("process outbox kafka message exhausted retries, will skip",
-				zap.String("topic", msg.Topic),
-				zap.Int("partition", msg.Partition),
-				zap.Int64("offset", msg.Offset),
-				zap.String("key", string(msg.Key)),
-				zap.Error(err),
-			)
-			c.recordFailedMessage(ctx, msg, err)
-			if err := c.reader.CommitMessages(ctx, msg); err != nil {
-				c.logWarn("commit skipped outbox kafka message failed", err)
+		if !c.finishMessage(ctx, msg) {
+			return
+		}
+	}
+}
+
+func (c *Consumer) finishMessage(ctx context.Context, msg kafka.Message) bool {
+	if err := c.handleMessageWithRetry(ctx, msg); err != nil {
+		metrics.OutboxConsumerFailures.WithLabelValues(c.groupID, "handler").Inc()
+		for ctx.Err() == nil {
+			if saveErr := c.recordFailedMessage(ctx, msg, err); saveErr == nil {
+				break
+			} else {
+				metrics.OutboxConsumerFailures.WithLabelValues(c.groupID, "dead_letter").Inc()
+				c.logWarn("persist outbox dead letter failed", saveErr)
+			}
+			if !contextutil.Sleep(ctx, c.retryDelay) {
+				return false
+			}
+		}
+	}
+	for ctx.Err() == nil {
+		if err := c.reader.CommitMessages(ctx, msg); err != nil {
+			metrics.OutboxConsumerFailures.WithLabelValues(c.groupID, "commit").Inc()
+			c.logWarn("commit outbox message failed", err)
+			if !contextutil.Sleep(ctx, time.Second) {
+				return false
 			}
 			continue
 		}
-
-		if err := c.reader.CommitMessages(ctx, msg); err != nil {
-			c.logWarn("commit outbox kafka message failed", err)
+		if !msg.Time.IsZero() {
+			metrics.OutboxLastProcessedAge.WithLabelValues(c.groupID).Set(max(0, time.Since(msg.Time).Seconds()))
 		}
+		return true
 	}
+	return false
 }
 
 // handleMessageWithRetry 对一条消息的重试包装，最多重试 c.maxRetries 次。
@@ -171,15 +182,17 @@ func (c *Consumer) handleMessageWithRetry(ctx context.Context, msg kafka.Message
 }
 
 // recordFailedMessage 将失败消息写入死信记录。
-func (c *Consumer) recordFailedMessage(ctx context.Context, msg kafka.Message, cause error) {
+func (c *Consumer) recordFailedMessage(ctx context.Context, msg kafka.Message, cause error) error {
 	if c.failureRecorder == nil {
-		return
+		return fmt.Errorf("outbox dead-letter recorder is missing")
 	}
 	pubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := c.failureRecorder.Create(pubCtx, CanalOutboxTopic, "", msg.Value, cause); err != nil {
-		c.logger.Warn("record failed outbox message failed", zap.Error(err))
+	topic := msg.Topic
+	if topic == "" {
+		topic = CanalOutboxTopic
 	}
+	return c.failureRecorder.Create(pubCtx, topic, fmt.Sprintf("%s:%d:%d", c.groupID, msg.Partition, msg.Offset), msg.Value, cause)
 }
 
 // handleMessage 解析一条 Kafka 消息，提取 outbox 行并逐行处理。
@@ -202,11 +215,6 @@ func (c *Consumer) handleMessage(ctx context.Context, value []byte) error {
 }
 
 // extractRows 从 CanalEnvelope JSON 中提取 outbox 行。
-//
-// 过滤规则：
-//   - 表名必须是 "outbox"
-//   - 变更类型必须是 INSERT 或 UPDATE
-//   - Payload 为空的行会被保留（由调用方决定是否跳过）
 func extractRows(value []byte) ([]Row, error) {
 	var envelope CanalEnvelope
 	if err := json.Unmarshal(value, &envelope); err != nil {

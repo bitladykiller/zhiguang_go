@@ -52,27 +52,6 @@ type App struct {
 }
 
 // NewApp 创建一个新的应用实例。
-//
-// 功能：
-//
-//	将路由引擎、配置、日志器和后台 Runner 组装为一个 App 实例。
-//	采用函数选项模式（varargs）传递后台 Runner，使得 Runner 列表可扩展。
-//
-// 参数：
-//   - router:    Gin 路由引擎（已配置好所有路由和中间件）
-//   - cfg:       全局应用配置
-//   - logger:    zap 结构化日志器
-//   - background: 零个或多个后台 Runner（可选，可能为 nil）
-//
-// 返回值：
-//   - *App: 组装完成的应用实例
-//
-// 设计决策：
-//
-//	使用变长参数（...BackgroundRunner）而非切片参数，
-//	使得调用时可以传入零个、一个或多个 Runner，API 更简洁：
-//	  NewApp(router, cfg, logger)
-//	  NewApp(router, cfg, logger, bridge, consumer1, consumer2)
 func NewApp(router *gin.Engine, cfg *config.Config, logger *zap.Logger, background ...BackgroundRunner) *App {
 	return &App{
 		router:     router,
@@ -84,39 +63,11 @@ func NewApp(router *gin.Engine, cfg *config.Config, logger *zap.Logger, backgrou
 }
 
 // AddCleanup 注册应用关闭阶段需要执行的资源清理函数。
-//
-// 常见场景包括：
-//   - 关闭 DB 连接池
-//   - 关闭 Redis 客户端
-//   - Flush/Close Kafka writer
 func (a *App) AddCleanup(cleanup ...CleanupFunc) {
 	a.cleanup = append(a.cleanup, cleanup...)
 }
 
 // Run 启动 HTTP 服务，并一直阻塞到服务退出。
-//
-// 功能（启动流程）：
-//
-//	Step 1: 监听 SIGINT / SIGTERM，并创建贯穿整个应用生命周期的根上下文。
-//	Step 2: 启动所有后台 Runner，与 HTTP 服务共享同一个 root context。
-//	Step 3: 启动 http.Server。
-//	Step 4: 收到退出信号后先 cancel root context，再对 HTTP 服务执行优雅关闭。
-//	Step 5: 等待后台 Runner 退出，并执行资源清理函数。
-//
-// 参数：
-//   - 无（使用 App 实例持有的配置）
-//
-// 返回值：
-//   - error: Gin 路由启动失败时返回（如端口被占用）
-//
-// 设计决策：
-//
-//	使用同一个 root context 驱动 HTTP 和所有后台任务，保证关闭顺序可控。
-//	关闭时先 cancel runner，再 Shutdown HTTP，可以让消费者和桥接器尽快停止拉取新任务。
-//
-// 边界情况：
-//   - Runner 为 nil：跳过（不启动），避免 nil goroutine 导致 panic
-//   - 端口被占用：ListenAndServe 返回错误，程序退出
 func (a *App) Run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

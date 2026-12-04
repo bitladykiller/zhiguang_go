@@ -60,11 +60,6 @@ func (c *Consumer) SetFailedMessageRecorder(r outbox.FailedMessageRecorder) {
 }
 
 // Start 阻塞消费直到 ctx 取消。
-//
-// 消费循环由 outbox.Consumer 提供，它逐条拉取并提交。
-// 原先的自研循环有一个隐蔽缺陷：它固定 `for i := 0; i < 100; i++ { FetchMessage }`
-// 攒满 100 条才处理，而 FetchMessage 是阻塞调用——
-// 低流量时消息会一直卡在缓冲里不被处理，信息流迟迟不更新。
 func (c *Consumer) Start(ctx context.Context) {
 	if c == nil || c.inner == nil {
 		return

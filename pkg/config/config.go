@@ -54,9 +54,6 @@ const (
 	DefaultLikersCacheMaxSize      = 500
 	DefaultLikersCacheTTLMinutes   = 5
 	DefaultTokenBucketPExpireMs    = 60000
-	DefaultRelationL1CacheSizeMB   = 10
-	DefaultRelationL1CacheTTL      = 600
-	DefaultFillL1Limit             = 500
 	DefaultFallbackExhaustedTTLMin = 10
 	DefaultRebuildRateWindowSec    = 60
 	DefaultRebuildRatePermits      = 5
@@ -302,23 +299,9 @@ type BackoffConfig struct {
 	MaxMs  int `yaml:"max_ms"`
 }
 
-// CacheConfig 配置多级缓存系统。
+// CacheConfig 配置缓存系统。
 type CacheConfig struct {
-	L2     L2CacheConfig `yaml:"l2"`
-	HotKey HotKeyConfig  `yaml:"hotkey"`
-}
-
-// L2CacheConfig 保存不同 feed 类型对应的二级缓存配置。
-type L2CacheConfig struct {
-	PublicCfg CacheItemConfig `yaml:"public_cfg"`
-	MineCfg   CacheItemConfig `yaml:"mine_cfg"`
-}
-
-// CacheItemConfig 定义单个缓存实例的 TTL 和最大容量。
-type CacheItemConfig struct {
-	TTLSeconds         int `yaml:"ttl_seconds"`
-	MaxSize            int `yaml:"max_size"`
-	FreeCacheDefaultMB int `yaml:"free_cache_default_mb"`
+	HotKey HotKeyConfig `yaml:"hotkey"`
 }
 
 // HotKeyConfig 控制热点键识别与 TTL 延长行为。
@@ -373,13 +356,11 @@ type OpenAIConfig struct {
 
 // RelationConfig 配置关系服务。
 type RelationConfig struct {
-	BigVThreshold  int                          `yaml:"big_v_threshold"`
 	TokenBucket    RelationTokenBucketConfig    `yaml:"token_bucket"`
 	CacheTTL       int                          `yaml:"cache_ttl"`
 	ZSetWarmLimit  int                          `yaml:"zset_warm_limit"`
 	CacheLock      RelationCacheLockConfig      `yaml:"cache_lock"`
 	InvalidateLock RelationInvalidateLockConfig `yaml:"invalidate_lock"`
-	L1Cache        RelationL1CacheConfig        `yaml:"l1_cache"`
 	Fallback       RelationFallbackConfig       `yaml:"fallback"`
 	MaxOffset      int                          `yaml:"max_offset"`
 }
@@ -402,12 +383,6 @@ type RelationCacheLockConfig struct {
 // RelationInvalidateLockConfig 配置缓存失效锁参数。
 type RelationInvalidateLockConfig struct {
 	WaitLimitMs int `yaml:"wait_limit_ms"`
-}
-
-// RelationL1CacheConfig 配置关系 L1 缓存参数。
-type RelationL1CacheConfig struct {
-	TTLSeconds int `yaml:"ttl_seconds"`
-	FillLimit  int `yaml:"fill_limit"`
 }
 
 // RelationFallbackConfig 配置关系降级参数。
@@ -435,23 +410,13 @@ type KnowPostConfig struct {
 
 // KnowPostDetailCacheConfig 配置知文详情缓存。
 type KnowPostDetailCacheConfig struct {
-	L1TTLSeconds int `yaml:"l1_ttl_seconds"`
-	// VersionCacheTTLSeconds 是详情缓存版本号在进程内缓存的秒数。
-	//
-	// 版本号被编码进缓存键，因此「读 L1」必须先「知道版本号」。若每次都去 Redis 取，
-	// L1 命中也要付一次网络往返，进程内缓存就失去了意义。
-	// 用极短 TTL 缓存版本号即可让 L1 命中真正做到零 Redis IO。
-	//
-	// 取值：0 使用默认值 2 秒；负数表示关闭本缓存（每次读 Redis，保持版本号强即时）。
-	// 代价是其他实例写入后，本实例最多延迟该秒数才切到新键。
-	VersionCacheTTLSeconds int `yaml:"version_cache_ttl_seconds"`
-	NullTTLBase            int `yaml:"null_ttl_base"`
-	NullJitter             int `yaml:"null_jitter"`
-	L2TTLBase              int `yaml:"l2_ttl_base"`
-	L2Jitter               int `yaml:"l2_jitter"`
-	TTLLow                 int `yaml:"ttl_low"`
-	TTLMedium              int `yaml:"ttl_medium"`
-	TTLHigh                int `yaml:"ttl_high"`
+	NullTTLBase int `yaml:"null_ttl_base"`
+	NullJitter  int `yaml:"null_jitter"`
+	L2TTLBase   int `yaml:"l2_ttl_base"`
+	L2Jitter    int `yaml:"l2_jitter"`
+	TTLLow      int `yaml:"ttl_low"`
+	TTLMedium   int `yaml:"ttl_medium"`
+	TTLHigh     int `yaml:"ttl_high"`
 	// 存在性过滤：第三方 RedisBloom（CF.*）+ 空值缓存叠加，前置拦扫号 ID。
 	// 算法在 Redis 模块；本服务仅配置容量/键名。配置键名保留 bloom_* 兼容。
 	BloomEnabled           *bool   `yaml:"bloom_enabled"`
@@ -462,21 +427,11 @@ type KnowPostDetailCacheConfig struct {
 
 // KnowPostFeedCacheConfig 配置知文 Feed 缓存。
 type KnowPostFeedCacheConfig struct {
-	SafeSize         int `yaml:"safe_size"`
-	L1TTLSeconds     int `yaml:"l1_ttl_seconds"`
-	L2IDListTTLBase  int `yaml:"l2_id_list_ttl_base"`
-	L2IDListJitter   int `yaml:"l2_id_list_jitter"`
-	L2HasMoreTTLBase int `yaml:"l2_has_more_ttl_base"`
-	L2HasMoreJitter  int `yaml:"l2_has_more_jitter"`
-	L2ItemTTLBase    int `yaml:"l2_item_ttl_base"`
-	L2ItemJitter     int `yaml:"l2_item_jitter"`
-	L2MineTTLBase    int `yaml:"l2_mine_ttl_base"`
-	L2MineJitter     int `yaml:"l2_mine_jitter"`
-	L1MineTTLSeconds int `yaml:"l1_mine_ttl_seconds"`
-	ExtendTTLBase    int `yaml:"extend_ttl_base"`
-	TTLLow           int `yaml:"ttl_low"`
-	TTLMedium        int `yaml:"ttl_medium"`
-	TTLHigh          int `yaml:"ttl_high"`
+	SafeSize          int `yaml:"safe_size"`
+	PublicPageTTLBase int `yaml:"public_page_ttl_base"`
+	PublicPageJitter  int `yaml:"public_page_jitter"`
+	L2MineTTLBase     int `yaml:"l2_mine_ttl_base"`
+	L2MineJitter      int `yaml:"l2_mine_jitter"`
 }
 
 // BootstrapConfig 配置 bootstrap 模块的 runner 间隔时间。
@@ -502,9 +457,6 @@ func (c *Config) ApplyDefaults() {
 	c.KnowPost.FeedCache.ApplyDefaults()
 
 	// Relation defaults
-	if c.Relation.BigVThreshold <= 0 {
-		c.Relation.BigVThreshold = 500
-	}
 	if c.Relation.ZSetWarmLimit <= 0 {
 		c.Relation.ZSetWarmLimit = 2000
 	}
@@ -519,12 +471,6 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Relation.InvalidateLock.WaitLimitMs <= 0 {
 		c.Relation.InvalidateLock.WaitLimitMs = 2000
-	}
-	if c.Relation.L1Cache.TTLSeconds <= 0 {
-		c.Relation.L1Cache.TTLSeconds = 600
-	}
-	if c.Relation.L1Cache.FillLimit <= 0 {
-		c.Relation.L1Cache.FillLimit = 500
 	}
 	if c.Relation.Fallback.ExhaustedTTLMinutes <= 0 {
 		c.Relation.Fallback.ExhaustedTTLMinutes = 10
@@ -669,9 +615,6 @@ type FanoutConfig struct {
 // 这是该节默认值的**唯一出处**：全局 ApplyDefaults 与业务侧的零配置回退
 // （detailCacheConfig）都调用本方法，杜绝“两处数字靠注释保持一致”的双源漂移。
 func (c *KnowPostDetailCacheConfig) ApplyDefaults() {
-	if c.L1TTLSeconds <= 0 {
-		c.L1TTLSeconds = 60
-	}
 	if c.NullTTLBase <= 0 {
 		c.NullTTLBase = 30
 	}
@@ -717,13 +660,9 @@ func (c *KnowPostFeedCacheConfig) ApplyDefaults() {
 		p   *int
 		def int
 	}{
-		{&c.SafeSize, 50}, {&c.L1TTLSeconds, 15},
-		{&c.L2IDListTTLBase, 60}, {&c.L2IDListJitter, 31},
-		{&c.L2HasMoreTTLBase, 10}, {&c.L2HasMoreJitter, 11},
-		{&c.L2ItemTTLBase, 60}, {&c.L2ItemJitter, 31},
+		{&c.SafeSize, 50},
+		{&c.PublicPageTTLBase, 10}, {&c.PublicPageJitter, 11},
 		{&c.L2MineTTLBase, 30}, {&c.L2MineJitter, 21},
-		{&c.L1MineTTLSeconds, 30}, {&c.ExtendTTLBase, 60},
-		{&c.TTLLow, 30}, {&c.TTLMedium, 60}, {&c.TTLHigh, 300},
 	} {
 		if *d.p <= 0 {
 			*d.p = d.def
