@@ -81,7 +81,7 @@ end
 return 0
 `)
 
-// TryAcquire 尝试获取一个带看门狗续租能力的 Redis 分布式锁。
+// TryAcquire 尝试一次获取可续租的锁。锁被占用时返回 (nil, false, nil)。
 func TryAcquire(ctx context.Context, client *redis.Client, lockKey string, options Options, logger *zap.Logger) (*Lock, bool, error) {
 	opts := options.normalized()
 	token := uuid.NewString()
@@ -108,7 +108,8 @@ func TryAcquire(ctx context.Context, client *redis.Client, lockKey string, optio
 	return lock, true, nil
 }
 
-// AcquireWithRetry 持续重试直到成功获取锁或 ctx 结束。
+// AcquireWithRetry 在锁被占用时等待重试，直到成功或上下文结束。
+// Redis 操作失败会立即返回。
 func AcquireWithRetry(
 	ctx context.Context,
 	client *redis.Client,

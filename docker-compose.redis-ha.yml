@@ -1,0 +1,101 @@
+x-redis-node: &redis-node
+  image: redis/redis-stack-server:7.2.0-v10
+  restart: unless-stopped
+  entrypoint: ["/bin/sh", "/opt/zhiguang/start.sh"]
+  networks: [backend]
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 5s
+    timeout: 2s
+    retries: 10
+
+x-sentinel: &sentinel
+  <<: *redis-node
+  depends_on:
+    redis:
+      condition: service_started
+    redis-replica-1:
+      condition: service_started
+    redis-replica-2:
+      condition: service_started
+  healthcheck:
+    test: ["CMD-SHELL", "redis-cli -p 26379 SENTINEL CKQUORUM zhiguang | grep -q '^OK'"]
+    interval: 5s
+    timeout: 2s
+    retries: 12
+
+x-sentinel-client-env: &sentinel-client-env
+  ZG_REDIS_SENTINEL_MASTER: zhiguang
+  ZG_REDIS_SENTINEL_ADDRS: '["redis-sentinel-1:26379","redis-sentinel-2:26379","redis-sentinel-3:26379"]'
+  ZG_REDIS_PASSWORD: ""
+  ZG_REDIS_SENTINEL_USERNAME: ""
+  ZG_REDIS_SENTINEL_PASSWORD: ""
+
+x-app-dependencies: &app-dependencies
+  mysql:
+    condition: service_healthy
+  elasticsearch:
+    condition: service_started
+  kafka-init:
+    condition: service_completed_successfully
+  minio-init:
+    condition: service_completed_successfully
+  redis-sentinel-1:
+    condition: service_healthy
+
+services:
+  app:
+    environment: *sentinel-client-env
+    depends_on: !override
+      <<: *app-dependencies
+  app-secondary:
+    environment: *sentinel-client-env
+    depends_on: !override
+      <<: *app-dependencies
+
+  redis:
+    <<: *redis-node
+    command: [redis, redis]
+    volumes:
+      - ./docker/redis/start.sh:/opt/zhiguang/start.sh:ro
+
+  redis-replica-1:
+    <<: *redis-node
+    command: [redis, redis-replica-1]
+    depends_on: [redis]
+    volumes:
+      - redis_ha_replica_1:/data
+      - ./docker/redis/start.sh:/opt/zhiguang/start.sh:ro
+  redis-replica-2:
+    <<: *redis-node
+    command: [redis, redis-replica-2]
+    depends_on: [redis]
+    volumes:
+      - redis_ha_replica_2:/data
+      - ./docker/redis/start.sh:/opt/zhiguang/start.sh:ro
+
+  redis-sentinel-1:
+    <<: *sentinel
+    command: [sentinel, redis-sentinel-1]
+    volumes:
+      - redis_ha_sentinel_1:/data
+      - ./docker/redis/start.sh:/opt/zhiguang/start.sh:ro
+  redis-sentinel-2:
+    <<: *sentinel
+    command: [sentinel, redis-sentinel-2]
+    volumes:
+      - redis_ha_sentinel_2:/data
+      - ./docker/redis/start.sh:/opt/zhiguang/start.sh:ro
+  redis-sentinel-3:
+    <<: *sentinel
+    command: [sentinel, redis-sentinel-3]
+    volumes:
+      - redis_ha_sentinel_3:/data
+      - ./docker/redis/start.sh:/opt/zhiguang/start.sh:ro
+
+volumes:
+  redis_ha_replica_1:
+  redis_ha_replica_2:
+  redis_ha_sentinel_1:
+  redis_ha_sentinel_2:
+  redis_ha_sentinel_3:

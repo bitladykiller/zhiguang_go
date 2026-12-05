@@ -48,7 +48,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 
-	"github.com/zhiguang/app/internal/model"
 	"github.com/zhiguang/app/pkg/metrics"
 )
 
@@ -107,8 +106,8 @@ func (s *Service) Celebrities() *CelebrityRegistry {
 	return s.celebrities
 }
 
-// FanoutPost 处理一条新发布的知文。
-func (s *Service) FanoutPost(ctx context.Context, event *model.FanoutEvent) error {
+// FanoutPost 写入作者发件箱。普通作者的知文同时推送给粉丝，大 V 走读扩散。
+func (s *Service) FanoutPost(ctx context.Context, event *FanoutEvent) error {
 	if s == nil || s.redisClient == nil || event == nil {
 		return nil
 	}
@@ -132,7 +131,7 @@ func (s *Service) FanoutPost(ctx context.Context, event *model.FanoutEvent) erro
 }
 
 // writeAuthorBox 把帖子写入作者发件箱，并裁剪到配置的长度上限。
-func (s *Service) writeAuthorBox(ctx context.Context, event *model.FanoutEvent) error {
+func (s *Service) writeAuthorBox(ctx context.Context, event *FanoutEvent) error {
 	key := authorBoxKey(event.CreatorID)
 	member := strconv.FormatUint(event.PostID, 10)
 
@@ -147,7 +146,7 @@ func (s *Service) writeAuthorBox(ctx context.Context, event *model.FanoutEvent) 
 }
 
 // pushToFollowers 把帖子推送到全部粉丝的收件箱，并在触达量超阈值时转为拉模式。
-func (s *Service) pushToFollowers(ctx context.Context, event *model.FanoutEvent) error {
+func (s *Service) pushToFollowers(ctx context.Context, event *FanoutEvent) error {
 	member := strconv.FormatUint(event.PostID, 10)
 	score := float64(event.CreatedAt)
 
@@ -209,7 +208,7 @@ func (s *Service) pushToFollowers(ctx context.Context, event *model.FanoutEvent)
 	return nil
 }
 
-// pushBatch 用一次 pipeline 把帖子写入一批粉丝的收件箱，并维护删帖用的反向索引。
+// pushBatch 批量写入收件箱及删除知文时使用的反向索引。
 func (s *Service) pushBatch(ctx context.Context, fans []uint64, member string, score float64) error {
 	refKey := inboxRefKeyFromMember(member)
 	pipe := s.redisClient.Pipeline()
@@ -228,7 +227,7 @@ func (s *Service) pushBatch(ctx context.Context, fans []uint64, member string, s
 	return nil
 }
 
-// RemovePost 从发件箱与各粉丝收件箱中移除一条帖子。
+// RemovePost 从作者发件箱移除知文，并按反向索引清理已推送的收件箱。
 func (s *Service) RemovePost(ctx context.Context, authorID, postID uint64) error {
 	if s == nil || s.redisClient == nil {
 		return nil

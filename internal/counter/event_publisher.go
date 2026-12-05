@@ -25,12 +25,13 @@ type CounterEventProducer struct {
 	writer *kafka.Writer
 }
 
-// NewCounterEventProducer 创建计数事件 Kafka 生产者。
+// NewCounterEventProducer 创建旧版计数事件生产者。Writer 为空时发布会失败。
 func NewCounterEventProducer(writer *kafka.Writer) *CounterEventProducer {
 	return &CounterEventProducer{writer: writer}
 }
 
-// Publish 将计数变更事件序列化为 JSON 并写入 Kafka。
+// Publish 将计数变更写入 Kafka，消息键使用实体类型和 ID。
+// 调用方在发布失败时标记待修复实体。
 func (p *CounterEventProducer) Publish(ctx context.Context, event *CounterEvent) error {
 	if p == nil || p.writer == nil {
 		return fmt.Errorf("counter kafka writer is nil")

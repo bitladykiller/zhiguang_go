@@ -19,7 +19,8 @@ import (
 	"github.com/zhiguang/app/pkg/redislock"
 )
 
-// CacheReadThrough 封装「锁 → 双重检查缓存 → 回源」的通用模式。
+// CacheReadThrough 用可续租的锁合并并发回源。
+// 等待锁和取得锁后都会再查缓存，避免重复回源。
 func CacheReadThrough[T any](
 	ctx context.Context,
 	rdb *redis.Client,

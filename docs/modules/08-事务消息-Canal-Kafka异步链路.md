@@ -9,9 +9,7 @@
    Cleaner 作为后台任务分批删除保留期（默认 7 天）外的行；删行对链路完全安全
    （Canal 消费的是 INSERT 事件，DELETE 变更会被消费端过滤）。
 2. **outbox.DeadLetterRepository**：消费者「重试 3 次 → 记死信 → commit 跳过」，
-   死信落 `counter_failed_messages`（stage=outbox，表名为历史遗留、列本就通用），
-   search / relation / fanout 三个消费者统一注入。此前该挂点从无调用方，
-   重试耗尽的消息只剩一行 Warn、随 commit 永久消失。
+   搜索和关系消费者将原始消息写入 `outbox_dead_letters`，保存成功后再提交位点。
 
 ```mermaid
 flowchart TD
@@ -67,7 +65,7 @@ flowchart TD
 
 ## 2. 一句话介绍
 
-这个项目采用“事务 outbox + Canal 订阅 binlog + Kafka 分发 + 消费端重试 / 死信 / 业务幂等”的组合，把业务主库写入和异步派生链路解耦开来：业务事务只保证主数据和 outbox 同时提交，后续由 Canal 把 outbox 变更桥到 `canal-outbox`；search / relation 两个 consumer group 各自投影。搜索用同 ID 覆盖写保持幂等；关系用 Redis 去重键 + ZSet 幂等写，并在消费端直接改用户 following/follower SDS。like/fav 的 `counter-events` 与写扩散 `fanout` 都是**旁路**，不要讲成同一条 canal-outbox 流水线。
+业务事务提交主数据与 Outbox 后，Canal 将变更转发到 `canal-outbox`。搜索和关系消费者使用独立消费者组。搜索消费者唤醒工作器，工作器也会扫描同事务登记的 MySQL 待办。关系消费者从 MySQL 重算计数。Canal 客户端断线时 Bridge 会重连并记录告警，可通过 `/health/runners` 与 Canal 日志排查。
 
 ## 3. 核心流程（教学深挖：双写一致性与 Outbox + Canal 机制）
 
@@ -102,8 +100,8 @@ flowchart TD
     end
 
     subgraph 阶段3_下游消费投影["阶段 3: 下游消费与最终一致 (Consumers)"]
-      K --> L1[search.OutboxConsumer -> 重查 DB -> 幂等覆盖写 ES]
-      K --> L2[relation.OutboxConsumer -> SETNX 去重 -> 幂等写 ZSet]
+      K --> L1[搜索消费者唤醒工作器]
+      K --> L2[关系消费者重算计数]
     end
 ```
 
@@ -155,9 +153,9 @@ flowchart TD
 
 具体幂等由业务 consumer 自己兜底：
 
-1. search consumer：按知文 ID 写 ES 文档，同一 ID 重复 upsert 会覆盖旧投影。
+1. 搜索消费者收到重复消息时可以重复唤醒工作器。工作器按知文 ID 和外部版本写入 Elasticsearch。
 2. relation consumer：用 Redis `SETNX dedup:rel:*` 做短窗口去重，并用 ZADD/ZREM 这类幂等操作更新投影。
-3. counter consumer：不走 outbox 通用 consumer，而是在 `counter-events` 链路里使用 partition 级 applied offset 水位。
+3. 互动计数使用独立消费链路。
 
 ```mermaid
 flowchart TD
@@ -167,7 +165,7 @@ flowchart TD
     D -->|是| E[commit]
     D -->|否| F[记坏消息并 commit 跳过]
     B --> G[业务 RowHandler]
-    G --> H1[search: 同 ID upsert 覆盖]
+    G --> H1[搜索：唤醒工作器]
     G --> H2[relation: SETNX 去重 + ZSet 幂等]
     I[counter-events 独立链路] --> J[partition watermark]
 ```
@@ -544,7 +542,7 @@ flowchart TD
 
 ## B8. 2 分钟展开回答
 
-> 这条异步链路解决的是双写一致性。业务服务不直接同时写 MySQL 和 ES/Redis/Kafka，而是在同一个 MySQL 事务里写主表和 outbox。事务提交后，Canal 订阅 outbox 的 binlog，把事件桥接到 Kafka 的 `canal-outbox` topic。下游 search 与 relation 两个 consumer group 各自投影：搜索回查 MySQL 后写 ES；关系更新 ZSet，并对 following/follower 做 HIncrBy。通用 outbox consumer 负责拉消息、解析、重试、失败记录和 commit 跳过，但不替业务保证副作用只执行一次。like/fav 计数是另一条 `counter-events`（Bitmap + 水位 + AggregationConsumer 内 dirty repair）；信息流扩散与 search、relation 共享 `canal-outbox`，只是消费者组不同，各自独立推进位点。
+> 业务事务同时提交主表和 Outbox，由 Canal 把事件转发到 Kafka。搜索消费者唤醒工作器，MySQL 索引待办可以独立补偿漏投。关系消费者回查 MySQL 并重算计数。通用消费者负责解析、重试、保存死信和提交位点，业务模块负责各自的幂等。
 
 ---
 
@@ -597,7 +595,7 @@ flowchart TD
 | `NewCleaner(db,cfg,logger)` | 零值补默认：7d 保留 / 1h 周期 / 1000 批；db nil → nil（跳过注册） |
 | `Cleaner.Start(ctx)` | **启动即清一轮**（长停机重启不用再等一个周期）→ ticker 循环；阻塞满足 Runner 契约 |
 | `cleanOnce(ctx)` | `DELETE … WHERE created_at < cutoff LIMIT batch` 循环到不足一批；批间 50ms 小憩摊平写压；出错终止本轮（下轮再试）；有删除量记 Info |
-| `DeadLetterRepository.Create(topic,key,payload,cause)` | INSERT counter_failed_messages（stage='outbox'，表名历史遗留、列本就通用）；nil 仓储安全 |
+| `DeadLetterRepository.Create(topic,key,payload,cause)` | INSERT counter_failed_messages（stage='outbox'，表名历史遗留、列本就通用）；原始字节以 `{encoding:"base64",data:"..."}` 写入 JSON 列，坏消息也可审计；nil 仓储安全 |
 
 ## C4. `internal/canal` — Bridge 与解析
 

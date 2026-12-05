@@ -2,6 +2,7 @@ package knowpost
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -18,7 +19,7 @@ import (
 // service 实现进行单元测试。
 type KnowPostWriteService interface {
 	CreateDraft(ctx context.Context, creatorID uint64, idempotencyKey string) (uint64, error)
-	ConfirmContent(ctx context.Context, creatorID, id uint64, objectKey, etag, sha256 string, size uint64) error
+	SaveContent(ctx context.Context, creatorID, id uint64, body string) error
 	UpdateMetadata(ctx context.Context, creatorID, id uint64, req *KnowPostPatchRequest) error
 	Publish(ctx context.Context, creatorID, id uint64) error
 	UpdateTop(ctx context.Context, creatorID, id uint64, isTop bool) error
@@ -33,8 +34,8 @@ type KnowPostReadService interface {
 
 // KnowPostFeedServiceInterface 定义 Feed 流读操作对外暴露的业务方法。
 type KnowPostFeedServiceInterface interface {
-	GetPublicFeed(ctx context.Context, page, size int, currentUserID *uint64) (*FeedPageResponse, error)
-	GetMyPublished(ctx context.Context, userID uint64, page, size int) (*FeedPageResponse, error)
+	GetPublicFeed(ctx context.Context, page, size int, currentUserID *uint64, cursor string) (*FeedPageResponse, error)
+	GetMyPublished(ctx context.Context, userID uint64, page, size int, cursor string) (*FeedPageResponse, error)
 	GetHomeFeed(ctx context.Context, userID uint64, cursor string, size int) (*HomeFeedResponse, error)
 }
 
@@ -50,6 +51,8 @@ type KnowPostHandler struct {
 	svc     KnowPostWriteService
 	readSvc KnowPostReadService
 	feedSvc KnowPostFeedServiceInterface
+	images  ImageStore
+	videos  *VideoService
 }
 
 // NewKnowPostHandler 创建处理器实例。
@@ -63,8 +66,9 @@ func (h *KnowPostHandler) RegisterRoutes(r *gin.RouterGroup) {
 	{
 		// 写操作（要求登录）
 		kp.POST("/draft", h.CreateDraft)
-		kp.PUT("/:id/content", h.ConfirmContent)
+		kp.PUT("/:id/content", h.SaveContent)
 		kp.PUT("/:id/metadata", h.UpdateMetadata)
+		kp.POST("/:id/images", h.UploadImage)
 		kp.POST("/:id/publish", h.Publish)
 		kp.PUT("/:id/top", h.UpdateTop)
 		kp.PUT("/:id/visibility", h.UpdateVisibility)
@@ -72,10 +76,12 @@ func (h *KnowPostHandler) RegisterRoutes(r *gin.RouterGroup) {
 
 		// 读操作（可选登录）
 		kp.GET("/:id", h.GetDetail)
+		kp.GET("/:id/images/:name", h.ReadImage)
 		kp.GET("/feed/public", h.GetPublicFeed)
 		kp.GET("/feed/mine", h.GetMyPublished)
 		kp.GET("/feed/home", h.GetHomeFeed)
 	}
+	h.registerVideoRoutes(kp)
 }
 
 // --- [处理函数] ---
@@ -97,8 +103,7 @@ func (h *KnowPostHandler) CreateDraft(c *gin.Context) {
 	response.Created(c, gin.H{"id": strconv.FormatUint(id, 10)})
 }
 
-// ConfirmContent 处理 PUT /knowposts/:id/content。
-func (h *KnowPostHandler) ConfirmContent(c *gin.Context) {
+func (h *KnowPostHandler) SaveContent(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
 		response.Error(c, errcode.ErrUnauthorized)
@@ -109,12 +114,14 @@ func (h *KnowPostHandler) ConfirmContent(c *gin.Context) {
 		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid id"))
 		return
 	}
-	var req KnowPostContentConfirmRequest
+	// JSON can escape a single decoded byte as six characters.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 6*maxBodyBytes+1024)
+	var req KnowPostContentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid request"))
 		return
 	}
-	if err := h.svc.ConfirmContent(c.Request.Context(), userID, id, req.ObjectKey, req.Etag, req.Sha256, req.Size); err != nil {
+	if err := h.svc.SaveContent(c.Request.Context(), userID, id, req.Body); err != nil {
 		middleware.RecordError(c, err)
 		response.Error(c, httputil.ToAppError(err))
 		return
@@ -137,6 +144,10 @@ func (h *KnowPostHandler) UpdateMetadata(c *gin.Context) {
 	var req KnowPostPatchRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid request"))
+		return
+	}
+	if err := validateImageReferences(id, req.ImgUrls); err != nil {
+		response.Error(c, httputil.ToAppError(err))
 		return
 	}
 	if err := h.svc.UpdateMetadata(c.Request.Context(), userID, id, &req); err != nil {
@@ -222,7 +233,10 @@ func (h *KnowPostHandler) GetDetail(c *gin.Context) {
 		response.Error(c, httputil.ToAppError(err))
 		return
 	}
-	response.Success(c, resp)
+	response.Success(c, struct {
+		*KnowPostDetailResponse
+		CanEditImages bool `json:"can_edit_images"`
+	}{resp, userID != nil && resp.AuthorID == strconv.FormatUint(*userID, 10)})
 }
 
 // GetPublicFeed 处理 GET /knowposts/feed/public。
@@ -233,7 +247,7 @@ func (h *KnowPostHandler) GetPublicFeed(c *gin.Context) {
 	if uid, ok := middleware.GetUserID(c); ok {
 		userID = &uid
 	}
-	resp, err := h.feedSvc.GetPublicFeed(c.Request.Context(), page, size, userID)
+	resp, err := h.feedSvc.GetPublicFeed(c.Request.Context(), page, size, userID, c.Query("cursor"))
 	if err != nil {
 		middleware.RecordError(c, err)
 		response.Error(c, httputil.ToAppError(err))
@@ -251,7 +265,7 @@ func (h *KnowPostHandler) GetMyPublished(c *gin.Context) {
 	}
 	page := httputil.QueryInt(c, "page", 1)
 	size := httputil.QueryInt(c, "size", 20)
-	resp, err := h.feedSvc.GetMyPublished(c.Request.Context(), userID, page, size)
+	resp, err := h.feedSvc.GetMyPublished(c.Request.Context(), userID, page, size, c.Query("cursor"))
 	if err != nil {
 		middleware.RecordError(c, err)
 		response.Error(c, httputil.ToAppError(err))

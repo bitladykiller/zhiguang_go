@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/pkg/config"
@@ -26,6 +26,7 @@ func newTestDetailService(t *testing.T, srv *miniredis.Miniredis) *KnowPostDetai
 	return &KnowPostDetailService{
 		redis:  rdb,
 		logger: zap.NewNop(),
+		miss:   cache.NewMissPolicy(2),
 	}
 }
 
@@ -76,8 +77,10 @@ type mockRepo struct {
 func (r *mockRepo) FindDetailByID(_ context.Context, _ uint64) (*KnowPostDetailRow, error) {
 	return r.detail, r.err
 }
-func (r *mockRepo) InsertDraft(_ context.Context, _ *KnowPost) error             { return nil }
-func (r *mockRepo) UpdateContent(_ context.Context, _ *KnowPost) (int64, error)  { return 0, nil }
+func (r *mockRepo) InsertDraft(_ context.Context, _ *KnowPost) error { return nil }
+func (r *mockRepo) SaveContent(_ context.Context, _, _ uint64, _ string) (bool, error) {
+	return false, nil
+}
 func (r *mockRepo) UpdateMetadata(_ context.Context, _ *KnowPost) (int64, error) { return 0, nil }
 func (r *mockRepo) Publish(_ context.Context, _, _ uint64) (int64, error)        { return 0, nil }
 func (r *mockRepo) UpdateTop(_ context.Context, _, _ uint64, _ bool) (int64, error) {
@@ -87,10 +90,10 @@ func (r *mockRepo) UpdateVisibility(_ context.Context, _, _ uint64, _ KnowPostVi
 	return 0, nil
 }
 func (r *mockRepo) SoftDelete(_ context.Context, _, _ uint64) (int64, error) { return 0, nil }
-func (r *mockRepo) ListFeedPublic(_ context.Context, _, _ int) ([]KnowPostFeedRow, error) {
+func (r *mockRepo) ListFeedPublic(_ context.Context, _ feedWindow) ([]KnowPostFeedRow, error) {
 	return nil, nil
 }
-func (r *mockRepo) ListMyPublished(_ context.Context, _ uint64, _, _ int) ([]KnowPostFeedRow, error) {
+func (r *mockRepo) ListMyPublished(_ context.Context, _ uint64, _ feedWindow) ([]KnowPostFeedRow, error) {
 	return nil, nil
 }
 func (r *mockRepo) FindByIDs(_ context.Context, _ []uint64) ([]KnowPostFeedRow, error) {
@@ -102,7 +105,7 @@ func (r *mockRepo) FindFeedRowsByIDs(_ context.Context, _ []uint64, _ []KnowPost
 func (r *mockRepo) ListIDsForBloom(_ context.Context, _ uint64, _ int) ([]uint64, error) {
 	return nil, nil
 }
-func (r *mockRepo) WithDB(_ sqlx.ExtContext) Repo { return r }
+func (r *mockRepo) WithDB(_ *gorm.DB) Repo { return r }
 
 // ============================================================================
 // TestGetDetail_CachePenetration

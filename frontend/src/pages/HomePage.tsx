@@ -1,6 +1,6 @@
 import clsx from "clsx";
 import { ArrowRight, Edit3, Layers3, Sparkles } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import ArticleCard from "@/components/ArticleCard";
 import Constellation from "@/components/decor/Constellation";
@@ -10,29 +10,17 @@ import SearchBox from "@/components/SearchBox";
 import Button from "@/components/ui/Button";
 import EmptyState from "@/components/ui/EmptyState";
 import AppLayout from "@/layouts/AppLayout";
-import { contentService } from "@/services/contentService";
-import type { Article } from "@/types/domain";
+import FeedPageActions from "@/components/FeedPageActions";
+import { useArticleFeed } from "@/features/feed/useArticleFeed";
 import styles from "@/pages/PageStyles.module.css";
 import home from "@/pages/HomePage.module.css";
 
 const HomePage = () => {
-  const [articles, setArticles] = useState<Article[]>([]);
+  const feed = useArticleFeed("public", "public");
+  const { items: articles, loading } = feed;
+  const initialLoading = loading && articles.length === 0;
   const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(true);
   const navigate = useNavigate();
-
-  useEffect(() => {
-    let cancelled = false;
-    void contentService.feed().then((items) => {
-      if (!cancelled) {
-        setArticles(items);
-        setLoading(false);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const featured = useMemo(() => articles.find((item) => item.pinned) ?? articles[0], [articles]);
   const regular = featured ? articles.filter((item) => item.id !== featured.id) : articles;
@@ -90,11 +78,11 @@ const HomePage = () => {
               </div>
               <span className={styles.sectionRule} aria-hidden="true" />
             </header>
-            {loading ? (
+            {initialLoading ? (
               <EmptyState busy title="正在点灯" description="正在连接知光内容服务，摘取今夜的星光。" />
             ) : featured ? (
               <ArticleCard article={featured} featured />
-            ) : (
+            ) : feed.error ? null : (
               <EmptyState title="暂无内容" description="发布第一篇知文后，它会成为今晚的封面故事。" />
             )}
           </section>
@@ -146,7 +134,7 @@ const HomePage = () => {
             </div>
             <span className={styles.sectionRule} aria-hidden="true" />
           </header>
-          {loading ? (
+          {initialLoading ? (
             <EmptyState busy title="正在加载" description="星光稍候即至。" />
           ) : (
             <div className={styles.grid}>
@@ -155,6 +143,7 @@ const HomePage = () => {
               ))}
             </div>
           )}
+          <FeedPageActions {...feed} />
         </section>
       </div>
     </AppLayout>

@@ -18,34 +18,34 @@ import "time"
 
 // Following 表示 following 表中的一行数据，即关注关系的正向索引。
 type Following struct {
-	ID         uint64    `db:"id" json:"id"`
-	FromUserID uint64    `db:"from_user_id" json:"from_user_id"`
-	ToUserID   uint64    `db:"to_user_id" json:"to_user_id"`
-	RelStatus  int       `db:"rel_status" json:"rel_status"` // 1=有效，0=已取消
-	CreatedAt  time.Time `db:"created_at" json:"created_at"`
-	UpdatedAt  time.Time `db:"updated_at" json:"updated_at"`
+	ID         uint64    `gorm:"column:id" json:"id"`
+	FromUserID uint64    `gorm:"column:from_user_id" json:"from_user_id"`
+	ToUserID   uint64    `gorm:"column:to_user_id" json:"to_user_id"`
+	RelStatus  int       `gorm:"column:rel_status" json:"rel_status"` // 1=有效，0=已取消
+	CreatedAt  time.Time `gorm:"column:created_at" json:"created_at"`
+	UpdatedAt  time.Time `gorm:"column:updated_at" json:"updated_at"`
 }
 
 // Follower 表示 follower 表中的一行数据，即关注关系的反向索引。
 type Follower struct {
-	ID         uint64    `db:"id" json:"id"`
-	ToUserID   uint64    `db:"to_user_id" json:"to_user_id"`
-	FromUserID uint64    `db:"from_user_id" json:"from_user_id"`
-	RelStatus  int       `db:"rel_status" json:"rel_status"` // 1=有效，0=已取消
-	CreatedAt  time.Time `db:"created_at" json:"created_at"`
-	UpdatedAt  time.Time `db:"updated_at" json:"updated_at"`
+	ID         uint64    `gorm:"column:id" json:"id"`
+	ToUserID   uint64    `gorm:"column:to_user_id" json:"to_user_id"`
+	FromUserID uint64    `gorm:"column:from_user_id" json:"from_user_id"`
+	RelStatus  int       `gorm:"column:rel_status" json:"rel_status"` // 1=有效，0=已取消
+	CreatedAt  time.Time `gorm:"column:created_at" json:"created_at"`
+	UpdatedAt  time.Time `gorm:"column:updated_at" json:"updated_at"`
 }
 
 // Outbox 是多个模块共用的事务消息外发表。
 // 当知文、关系等模块需要将变更异步同步到搜索索引或缓存时，
 // 会在同一个事务内写入 outbox 表，随后由 Canal 捕获并投递到 Kafka。
 type Outbox struct {
-	ID            uint64    `db:"id" json:"id"`
-	AggregateType string    `db:"aggregate_type" json:"aggregate_type"`
-	AggregateID   *uint64   `db:"aggregate_id" json:"aggregate_id,omitempty"`
-	Type          string    `db:"type" json:"type"`       // 事件类型标识
-	Payload       string    `db:"payload" json:"payload"` // 事件内容的 JSON 序列化
-	CreatedAt     time.Time `db:"created_at" json:"created_at"`
+	ID            uint64    `gorm:"column:id" json:"id"`
+	AggregateType string    `gorm:"column:aggregate_type" json:"aggregate_type"`
+	AggregateID   *uint64   `gorm:"column:aggregate_id" json:"aggregate_id,omitempty"`
+	Type          string    `gorm:"column:type" json:"type"`       // 事件类型标识
+	Payload       string    `gorm:"column:payload" json:"payload"` // 事件内容的 JSON 序列化
+	CreatedAt     time.Time `gorm:"column:created_at" json:"created_at"`
 }
 
 // RelationEvent 是写入 Outbox 行中的 JSON 事件载荷（Payload）。
@@ -61,15 +61,15 @@ type RelationEvent struct {
 
 // FollowingRow 与 FollowerRow 是列表查询使用的轻量投影结构。
 type FollowingRow struct {
-	ID         uint64    `db:"id" json:"id"`
-	FromUserID uint64    `db:"from_user_id" json:"from_user_id"`
-	ToUserID   uint64    `db:"to_user_id" json:"to_user_id"`
-	CreatedAt  time.Time `db:"created_at" json:"created_at"`
+	ID         uint64    `gorm:"column:id" json:"id"`
+	FromUserID uint64    `gorm:"column:from_user_id" json:"from_user_id"`
+	ToUserID   uint64    `gorm:"column:to_user_id" json:"to_user_id"`
+	CreatedAt  time.Time `gorm:"column:created_at" json:"created_at"`
 }
 
 type FollowerRow struct {
-	ID         uint64    `db:"id" json:"id"`
-	ToUserID   uint64    `db:"to_user_id" json:"to_user_id"`
-	FromUserID uint64    `db:"from_user_id" json:"from_user_id"`
-	CreatedAt  time.Time `db:"created_at" json:"created_at"`
+	ID         uint64    `gorm:"column:id" json:"id"`
+	ToUserID   uint64    `gorm:"column:to_user_id" json:"to_user_id"`
+	FromUserID uint64    `gorm:"column:from_user_id" json:"from_user_id"`
+	CreatedAt  time.Time `gorm:"column:created_at" json:"created_at"`
 }

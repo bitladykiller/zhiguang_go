@@ -28,12 +28,12 @@ type SearchHandler struct {
 	svc SearchServiceInterface
 }
 
-// NewSearchHandler 创建一个搜索 HTTP handler。
+// NewSearchHandler 创建搜索处理器。服务为空时，搜索端点返回 503。
 func NewSearchHandler(svc SearchServiceInterface) *SearchHandler {
 	return &SearchHandler{svc: svc}
 }
 
-// RegisterRoutes 在给定的路由组下注册搜索相关的 HTTP 端点。
+// RegisterRoutes 注册全文搜索和自动补全端点。
 func (h *SearchHandler) RegisterRoutes(r *gin.RouterGroup) {
 	sr := r.Group("/search")
 	{
@@ -42,7 +42,7 @@ func (h *SearchHandler) RegisterRoutes(r *gin.RouterGroup) {
 	}
 }
 
-// Search 处理 GET /search，执行全文搜索并返回结果。
+// Search 按关键词检索知文，并为登录用户补充点赞和收藏状态。
 func (h *SearchHandler) Search(c *gin.Context) {
 	if h.svc == nil {
 		response.Error(c, errcode.ErrServiceUnavailable.WithMsg("search service is unavailable"))
@@ -73,7 +73,7 @@ func (h *SearchHandler) Search(c *gin.Context) {
 	response.Success(c, result)
 }
 
-// Suggest 处理 GET /search/suggest，返回前缀匹配的自动补全建议。
+// Suggest 返回指定前缀的搜索补全建议。
 func (h *SearchHandler) Suggest(c *gin.Context) {
 	if h.svc == nil {
 		response.Error(c, errcode.ErrServiceUnavailable.WithMsg("search service is unavailable"))

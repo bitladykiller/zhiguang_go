@@ -1,11 +1,4 @@
-// Package auth 实现基于 JWT 的鉴权体系，包含 RS256 签名、
-// 验证码流程、刷新令牌白名单以及审计日志能力。
-//
-// 架构组成：
-//   - JwtService：负责 RSA 密钥管理、令牌签发与校验
-//   - VerificationService：基于 Redis 的验证码生成与校验
-//   - AuthService：编排注册、登录、刷新令牌等业务流程
-//   - RefreshTokenStore：基于 Redis 管理刷新令牌生命周期
+// Package auth 提供注册、密码登录、JWT 会话管理及审计。
 package auth
 
 import (
@@ -20,14 +13,14 @@ type User = model.User
 
 // LoginLog 映射到登录审计表 login_logs。
 type LoginLog struct {
-	ID         uint64    `db:"id" json:"id"`
-	UserID     *uint64   `db:"user_id" json:"user_id,omitempty"`
-	Identifier string    `db:"identifier" json:"identifier"`
-	Channel    string    `db:"channel" json:"channel"`
-	IP         *string   `db:"ip" json:"ip,omitempty"`
-	UserAgent  *string   `db:"user_agent" json:"user_agent,omitempty"`
-	Status     string    `db:"status" json:"status"`
-	CreatedAt  time.Time `db:"created_at" json:"created_at"`
+	ID         uint64    `gorm:"column:id" json:"id"`
+	UserID     *uint64   `gorm:"column:user_id" json:"user_id,omitempty"`
+	Identifier string    `gorm:"column:identifier" json:"identifier"`
+	Channel    string    `gorm:"column:channel" json:"channel"`
+	IP         *string   `gorm:"column:ip" json:"ip,omitempty"`
+	UserAgent  *string   `gorm:"column:user_agent" json:"user_agent,omitempty"`
+	Status     string    `gorm:"column:status" json:"status"`
+	CreatedAt  time.Time `gorm:"column:created_at" json:"created_at"`
 }
 
 // ============================================================================
@@ -52,30 +45,9 @@ const (
 	IdentifierEmail IdentifierType = "EMAIL"
 )
 
-// VerificationScene 表示验证码发送所处的业务场景。
-type VerificationScene string
-
-const (
-	SceneRegister      VerificationScene = "REGISTER"
-	SceneLogin         VerificationScene = "LOGIN"
-	SceneResetPassword VerificationScene = "RESET_PASSWORD"
-)
-
-// VerificationCodeStatus 表示一次验证码校验的结果状态。
-type VerificationCodeStatus string
-
-const (
-	StatusNotFound        VerificationCodeStatus = "NOT_FOUND"
-	StatusExpired         VerificationCodeStatus = "EXPIRED"
-	StatusMismatch        VerificationCodeStatus = "MISMATCH"
-	StatusTooManyAttempts VerificationCodeStatus = "TOO_MANY_ATTEMPTS"
-	StatusSuccess         VerificationCodeStatus = "SUCCESS"
-)
-
 // 登录渠道常量
 const (
 	ChannelPassword = "PASSWORD"
-	ChannelCode     = "CODE"
 )
 
 // 登录状态常量
@@ -87,19 +59,6 @@ const (
 // ============================================================================
 // 结果类型
 // ============================================================================
-
-// VerificationCheckResult 封装 Verify() 的校验结果。
-type VerificationCheckResult struct {
-	Success bool                   `json:"success"`
-	Status  VerificationCodeStatus `json:"status"`
-}
-
-// SendCodeResult 封装 SendCode() 的返回结果。
-type SendCodeResult struct {
-	Identifier    string            `json:"identifier"`
-	Scene         VerificationScene `json:"scene"`
-	ExpireSeconds int               `json:"expire_seconds"`
-}
 
 // TokenPair 保存访问令牌、刷新令牌及其过期信息。
 type TokenPair struct {

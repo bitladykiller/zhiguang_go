@@ -2,6 +2,7 @@ package counter
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -41,7 +42,12 @@ type CounterServiceInterface interface {
 
 // CounterHandler 暴露计数器模块的 HTTP 接口。
 type CounterHandler struct {
-	svc CounterServiceInterface
+	svc      CounterServiceInterface
+	producer *EngagementProducer
+}
+
+func NewEngagementHandler(svc CounterServiceInterface, producer *EngagementProducer) *CounterHandler {
+	return &CounterHandler{svc: svc, producer: producer}
 }
 
 // NewCounterHandler 创建 CounterHandler 实例。
@@ -63,30 +69,31 @@ func (h *CounterHandler) RegisterRoutes(r *gin.RouterGroup) {
 	}
 }
 
-// Like 处理 POST /counter/like 请求。
+// Like 为当前用户设置点赞状态。Kafka 受理成功时返回 202。
 func (h *CounterHandler) Like(c *gin.Context) {
-	h.handleToggle(c, h.svc.Like)
+	h.handleToggle(c, h.svc.Like, "like", true)
 }
 
-// Unlike 处理 POST /counter/unlike 请求。
+// Unlike 为当前用户取消点赞。
 func (h *CounterHandler) Unlike(c *gin.Context) {
-	h.handleToggle(c, h.svc.Unlike)
+	h.handleToggle(c, h.svc.Unlike, "like", false)
 }
 
-// Fav 处理 POST /counter/fav 请求。
+// Fav 为当前用户设置收藏状态。
 func (h *CounterHandler) Fav(c *gin.Context) {
-	h.handleToggle(c, h.svc.Fav)
+	h.handleToggle(c, h.svc.Fav, "fav", true)
 }
 
-// Unfav 处理 POST /counter/unfav 请求。
+// Unfav 为当前用户取消收藏。
 func (h *CounterHandler) Unfav(c *gin.Context) {
-	h.handleToggle(c, h.svc.Unfav)
+	h.handleToggle(c, h.svc.Unfav, "fav", false)
 }
 
-// handleToggle 统一处理 Like/Unlike/Fav/Unfav 四个 toggle 接口的通用逻辑。
+// handleToggle 校验请求并提交互动命令，旧版服务直接返回状态是否变化。
 func (h *CounterHandler) handleToggle(
 	c *gin.Context,
 	toggleFn func(ctx context.Context, userID uint64, entityType, entityID string) (bool, error),
+	metric string, active bool,
 ) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -98,6 +105,19 @@ func (h *CounterHandler) handleToggle(
 		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid request"))
 		return
 	}
+	if h.producer != nil {
+		id, err := h.producer.Submit(c.Request.Context(), userID, req, metric, active)
+		if err != nil {
+			middleware.RecordError(c, err)
+			response.Error(c, httputil.ToAppError(err))
+			return
+		}
+		c.JSON(http.StatusAccepted, response.APIResponse[gin.H]{
+			Code: 0, Message: response.ResponseMessageSuccess,
+			Data: gin.H{"success": true, "accepted": true, "operation_id": id},
+		})
+		return
+	}
 	changed, err := toggleFn(c.Request.Context(), userID, req.EntityType, req.EntityID)
 	if err != nil {
 		middleware.RecordError(c, err)
@@ -107,7 +127,7 @@ func (h *CounterHandler) handleToggle(
 	response.Success(c, gin.H{"success": true, "changed": changed})
 }
 
-// GetCounts 处理 GET /counter/counts 请求。
+// GetCounts 返回实体的聚合计数，默认查询点赞和收藏。
 func (h *CounterHandler) GetCounts(c *gin.Context) {
 	entityType := c.Query("entity_type")
 	entityID := c.Query("entity_id")
@@ -128,7 +148,8 @@ func (h *CounterHandler) GetCounts(c *gin.Context) {
 	response.Success(c, gin.H{"data": counts})
 }
 
-// Status 处理 GET /counter/status 请求。
+// Status 返回当前用户对实体的点赞和收藏状态。
+// 旧版位图读失败时，响应带 degraded 标志。
 func (h *CounterHandler) Status(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -142,6 +163,16 @@ func (h *CounterHandler) Status(c *gin.Context) {
 		return
 	}
 
+	if h.producer != nil {
+		liked, faved, err := h.svc.IsLikedAndFaved(c.Request.Context(), userID, entityType, entityID)
+		if err != nil {
+			middleware.RecordError(c, err)
+			response.Error(c, httputil.ToAppError(err))
+			return
+		}
+		response.Success(c, gin.H{"is_liked": liked, "is_faved": faved})
+		return
+	}
 	liked, likedErr := h.svc.IsLiked(c.Request.Context(), userID, entityType, entityID)
 	faved, favedErr := h.svc.IsFaved(c.Request.Context(), userID, entityType, entityID)
 
@@ -152,7 +183,7 @@ func (h *CounterHandler) Status(c *gin.Context) {
 	response.Success(c, resp)
 }
 
-// GetLikers 处理 GET /counter/likers 请求。
+// GetLikers 按不透明游标分页返回点赞或收藏用户。
 func (h *CounterHandler) GetLikers(c *gin.Context) {
 	_, ok := middleware.GetUserID(c)
 	if !ok {

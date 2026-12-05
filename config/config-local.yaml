@@ -134,19 +134,6 @@ cache:
     extend_high_seconds: 120
     hot_mark_ttl_seconds: 60
 
-llm:
-  deepseek:
-    api_key: ""
-    base_url: ""
-    model: ""
-    temperature: 0.8
-  openai:
-    base_url: ""
-    api_key: ""
-    embedding_model: ""
-    dimensions: 1536
-  timeout_ms: 30000
-
 # 全局超时配置（可选，各模块有独立配置时优先使用模块配置）
 timeouts:
   http_client_timeout_ms: 30000

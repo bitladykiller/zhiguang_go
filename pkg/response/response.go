@@ -36,7 +36,7 @@ type APIResponse[T any] struct {
 	Data    T      `json:"data,omitempty"`
 }
 
-// Success 写入 HTTP 200 OK 响应，响应码固定为 0，并携带业务数据。
+// Success 写入 HTTP 200 和业务码 0。
 func Success[T any](c *gin.Context, data T) {
 	c.JSON(http.StatusOK, APIResponse[T]{
 		Code:    0,
@@ -45,7 +45,7 @@ func Success[T any](c *gin.Context, data T) {
 	})
 }
 
-// Created 写入 HTTP 201 Created 响应，用于资源创建成功后的响应。
+// Created 写入 HTTP 201 和业务码 0。
 func Created[T any](c *gin.Context, data T) {
 	c.JSON(http.StatusCreated, APIResponse[T]{
 		Code:    0,
@@ -54,12 +54,12 @@ func Created[T any](c *gin.Context, data T) {
 	})
 }
 
-// NoContent 写入 HTTP 204 No Content 响应，不返回响应体。
+// NoContent 写入无响应体的 HTTP 204。
 func NoContent(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-// Error 根据 AppError 中的业务错误码自动推导合适的 HTTP 状态码并返回错误响应。
+// Error 根据业务错误码生成 HTTP 响应并中断 Gin 处理链。
 func Error(c *gin.Context, appErr *errcode.AppError) {
 	httpStatus := errcode.HTTPStatusFromCode(appErr.Code)
 	c.AbortWithStatusJSON(httpStatus, APIResponse[any]{
@@ -68,7 +68,7 @@ func Error(c *gin.Context, appErr *errcode.AppError) {
 	})
 }
 
-// Fail 使用显式指定的 HTTP 状态码和错误消息返回失败响应。
+// Fail 使用显式 HTTP 状态码写入失败响应并中断 Gin 处理链。
 func Fail(c *gin.Context, httpStatus int, msg string) {
 	c.AbortWithStatusJSON(httpStatus, APIResponse[any]{
 		Code:    httpStatus,
@@ -76,7 +76,7 @@ func Fail(c *gin.Context, httpStatus int, msg string) {
 	})
 }
 
-// Abort 使用 AppError 直接中止请求，不包裹 APIResponse 结构。
+// Abort 直接输出 AppError 并中断 Gin 处理链。
 func Abort(c *gin.Context, appErr *errcode.AppError) {
 	c.AbortWithStatusJSON(errcode.HTTPStatusFromCode(appErr.Code), appErr)
 }

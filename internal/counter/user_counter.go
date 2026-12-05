@@ -30,7 +30,8 @@ func NewUserCounter(svc *CounterService) *UserCounter {
 	return &UserCounter{svc: svc}
 }
 
-// FollowerCount 返回用户的粉丝数。
+// FollowerCount 返回粉丝数及计数是否可用。
+// 缓存缺失或 Redis 故障时返回 (0, false)，扩散逻辑可据此回源。
 func (u *UserCounter) FollowerCount(ctx context.Context, userID uint64) (int64, bool) {
 	if u == nil || u.svc == nil || u.svc.redis == nil {
 		return 0, false
@@ -64,7 +65,8 @@ end
 return 0
 `)
 
-// ApplyFollowDeltaOnce 原子地「若首次见到 dedupeKey，则对关注双方计数 ±delta」。
+// ApplyFollowDeltaOnce 将去重标记和双方计数更新放在同一段 Lua 中。
+// 消息重投时，已处理的去重键会跳过计数更新。
 func (u *UserCounter) ApplyFollowDeltaOnce(ctx context.Context, dedupeKey string, ttl time.Duration, fromUserID, toUserID uint64, delta int64) (first bool, err error) {
 	if u == nil || u.svc == nil || u.svc.redis == nil {
 		return false, nil

@@ -31,7 +31,7 @@ type JwtService struct {
 	config     *config.JwtConfig
 }
 
-// NewJwtService 从配置指定的路径加载 RSA 密钥，并创建 JwtService。
+// NewJwtService 加载 RSA 签名密钥并创建 JWT 服务。
 func NewJwtService(cfg *config.JwtConfig) (*JwtService, error) {
 	privateKey, err := loadPrivateKey(cfg.PrivateKeyPath)
 	if err != nil {
@@ -50,7 +50,8 @@ func NewJwtService(cfg *config.JwtConfig) (*JwtService, error) {
 	}, nil
 }
 
-// IssueTokenPair 生成访问令牌（短期）和刷新令牌（长期）。
+// IssueTokenPair 签发访问令牌和刷新令牌。
+// 刷新令牌 ID 由调用方写入 Redis 白名单。
 func (s *JwtService) IssueTokenPair(user *User) (*TokenPair, error) {
 	refreshTokenID := uuid.New().String()
 	now := time.Now()
@@ -76,7 +77,7 @@ func (s *JwtService) IssueTokenPair(user *User) (*TokenPair, error) {
 	}, nil
 }
 
-// ValidateToken 使用 RS256 公钥校验并解析 JWT 字符串。
+// ValidateToken 使用 RSA 公钥校验 JWT 并返回有效声明。
 func (s *JwtService) ValidateToken(tokenStr string) (middleware.TokenClaims, error) {
 	token, err := jwt.ParseWithClaims(tokenStr, &JwtClaims{}, func(token *jwt.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodRSA); !ok {
@@ -95,7 +96,7 @@ func (s *JwtService) ValidateToken(tokenStr string) (middleware.TokenClaims, err
 	return nil, fmt.Errorf("无效的令牌")
 }
 
-// encode 根据自定义 claims 生成带 RS256 签名的 JWT 字符串。
+// encode 使用 RS256 签名，并在 JWT 头中写入配置的密钥 ID。
 func (s *JwtService) encode(user *User, issuedAt, expiresAt time.Time, tokenType, tokenID string) (string, error) {
 	claims := &JwtClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
@@ -116,7 +117,7 @@ func (s *JwtService) encode(user *User, issuedAt, expiresAt time.Time, tokenType
 	return token.SignedString(s.privateKey)
 }
 
-// loadPrivateKey 读取 PEM 编码的 RSA 私钥文件并解析为 Go 的 rsa.PrivateKey。
+// loadPrivateKey 读取 PKCS#8 或 PKCS#1 格式的 PEM RSA 私钥。
 func loadPrivateKey(path string) (*rsa.PrivateKey, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -146,7 +147,7 @@ func loadPrivateKey(path string) (*rsa.PrivateKey, error) {
 	return rsaKey, nil
 }
 
-// loadPublicKey 读取 PEM 编码的 RSA 公钥并解析为 Go 的 rsa.PublicKey。
+// loadPublicKey 读取 PEM 编码的 PKIX RSA 公钥。
 func loadPublicKey(path string) (*rsa.PublicKey, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

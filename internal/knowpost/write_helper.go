@@ -4,18 +4,6 @@ import "encoding/json"
 
 // --- [纯工具函数] ---
 
-// publicURL 根据 OSS 配置生成对象的公开访问地址。
-func (s *KnowPostService) publicURL(objectKey string) string {
-	if s.ossCfg.PublicDomain != "" {
-		domain := s.ossCfg.PublicDomain
-		if domain[len(domain)-1] == '/' {
-			domain = domain[:len(domain)-1]
-		}
-		return domain + "/" + objectKey
-	}
-	return "https://" + s.ossCfg.Bucket + "." + s.ossCfg.Endpoint + "/" + objectKey
-}
-
 // isValidVisible 校验可见性设置是否合法。
 func isValidVisible(v KnowPostVisibility) bool {
 	switch v {

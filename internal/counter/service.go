@@ -6,6 +6,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/pkg/config"
 	"github.com/zhiguang/app/pkg/redislock"
@@ -16,7 +17,8 @@ const defaultMaxChunk = uint64(128)
 // CounterService 提供原子化的计数开关操作。
 type CounterService struct {
 	redis              *redis.Client
-	atomicInteractions bool
+	engagementDB       *gorm.DB
+	atomicCounts       bool
 	producer           CounterEventPublisher
 	rebuildLockOptions redislock.Options
 	failureRecorder    CounterFailureRecorder
@@ -29,6 +31,18 @@ type CounterService struct {
 	auditLog           AuditLogger
 	// likersMaxChunk 是点赞者位图扫描的分片上限，决定可枚举的最大用户 ID。
 	likersMaxChunk uint64
+}
+
+func NewDurableCounterService(db *gorm.DB, rdb *redis.Client, cfg *config.CounterConfig, logger *zap.Logger) *CounterService {
+	service := NewAtomicCounterService(rdb, cfg, logger)
+	service.engagementDB = db
+	return service
+}
+
+func NewAtomicCounterService(rdb *redis.Client, cfg *config.CounterConfig, logger *zap.Logger) *CounterService {
+	service := NewCounterService(rdb, nil, cfg, nil, "", nil, logger, nil)
+	service.atomicCounts = true
+	return service
 }
 
 // AuditLogger 定义审计日志接口。
@@ -65,9 +79,6 @@ func NewCounterService(
 		likersMaxChunk:     likersMaxChunk(cfg),
 	}
 }
-
-// UseAtomicInteractions enables the Redis-only write path before serving requests.
-func (s *CounterService) UseAtomicInteractions() { s.atomicInteractions = true }
 
 func backoffConfig(cfg *config.CounterConfig) *config.BackoffConfig {
 	if cfg != nil {

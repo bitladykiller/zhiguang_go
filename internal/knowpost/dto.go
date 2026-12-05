@@ -13,6 +13,7 @@ import "time"
 //   - Liked、Faved：用户态字段，只在读取时根据当前用户动态补齐，不会进入缓存。
 //   - PublishTime：仅在 status 为 "published" 时有值。
 type KnowPostDetailResponse struct {
+	Body           *string    `json:"body,omitempty"`
 	ID             string     `json:"id"`
 	Title          *string    `json:"title"`
 	Description    *string    `json:"description"`
@@ -53,21 +54,19 @@ type FeedItemResponse struct {
 
 // FeedPageResponse 表示带分页信息的 feed 列表。
 type FeedPageResponse struct {
-	Items   []FeedItemResponse `json:"items"`
-	Page    int                `json:"page"`
-	Size    int                `json:"size"`
-	HasMore bool               `json:"has_more"`
+	Items      []FeedItemResponse `json:"items"`
+	Page       int                `json:"page"`
+	Size       int                `json:"size"`
+	HasMore    bool               `json:"has_more"`
+	NextCursor string             `json:"next_cursor,omitempty"`
 }
 
 // ============================================================================
 // 请求 DTO
 // ============================================================================
 
-type KnowPostContentConfirmRequest struct {
-	ObjectKey string `json:"object_key" binding:"required"`
-	Etag      string `json:"etag" binding:"required"`
-	Size      uint64 `json:"size" binding:"required"`
-	Sha256    string `json:"sha256" binding:"required"`
+type KnowPostContentRequest struct {
+	Body string `json:"body" binding:"required"`
 }
 
 type KnowPostPatchRequest struct {

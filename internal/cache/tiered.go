@@ -7,8 +7,11 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/zhiguang/app/pkg/cacheutil"
+	"github.com/zhiguang/app/pkg/contextutil"
+	"github.com/zhiguang/app/pkg/errcode"
 	"github.com/zhiguang/app/pkg/redislock"
 )
 
@@ -54,6 +57,36 @@ type ReadThrough[T any] struct {
 	LockKey     string
 	LockOptions redislock.Options
 	LockRetry   time.Duration
+	Policy      *MissPolicy
+}
+
+type MissPolicy struct {
+	group singleflight.Group
+	slots chan struct{}
+}
+
+func NewMissPolicy(limit int) *MissPolicy {
+	return &MissPolicy{slots: make(chan struct{}, limit)}
+}
+
+func (p *MissPolicy) Acquire(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return func() {}, nil
+	}
+	select {
+	case p.slots <- struct{}{}:
+		return func() { <-p.slots }, nil
+	default:
+		return nil, errcode.ErrServiceUnavailable.WithMsg("content is busy")
+	}
+}
+
+type hitResult[T any] struct {
+	value T
+	level HitLevel
 }
 
 // Get 按 Redis → (PreLoad) → 锁内 double-check → Loader 的顺序取值。
@@ -70,14 +103,71 @@ func (t *ReadThrough[T]) Get(ctx context.Context, key string, load Loader[T]) (T
 		return v, HitRedis, nil
 	}
 
+	if t.Policy == nil {
+		return t.readMiss(ctx, key, load)
+	}
+	work := t.Policy.group.DoChan(key, func() (any, error) {
+		workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		v, level, err := t.readMiss(workCtx, key, load)
+		return hitResult[T]{v, level}, err
+	})
+	select {
+	case <-ctx.Done():
+		return zero, HitLoad, ctx.Err()
+	case item := <-work:
+		hit := item.Val.(hitResult[T])
+		return hit.value, hit.level, item.Err
+	}
+}
+
+func (t *ReadThrough[T]) readMiss(ctx context.Context, key string, load Loader[T]) (T, HitLevel, error) {
+	var zero T
+	if t.Policy != nil {
+		if v, ok, err := t.getRedis(ctx, key); ok || err != nil {
+			return v, HitRedis, err
+		}
+	}
 	if t.PreLoad != nil {
 		if err := t.PreLoad(ctx); err != nil {
 			return zero, HitLoad, err
 		}
 	}
 
-	if t.LockKey == "" {
-		v, err := t.loadAndFill(ctx, key, load)
+	fill := func(ctx context.Context, cacheable bool) (T, error) {
+		release, err := t.Policy.Acquire(ctx)
+		if err != nil {
+			return zero, err
+		}
+		defer release()
+		return t.loadAndFill(ctx, key, load, cacheable)
+	}
+	if t.LockKey == "" || t.Redis == nil {
+		v, err := fill(ctx, t.Redis != nil)
+		return v, HitLoad, err
+	}
+	if t.Policy != nil {
+		lock, locked, err := redislock.TryAcquire(ctx, t.Redis, t.LockKey, t.LockOptions, t.Logger)
+		if err != nil {
+			v, err := fill(ctx, false)
+			return v, HitLoad, err
+		}
+		if !locked {
+			for range 3 {
+				if !contextutil.Sleep(ctx, t.LockRetry) {
+					return zero, HitLoad, ctx.Err()
+				}
+				if v, ok, err := t.getRedis(ctx, key); ok || err != nil {
+					return v, HitRedis, err
+				}
+			}
+			return zero, HitLoad, errcode.ErrServiceUnavailable.WithMsg("content is refreshing")
+		}
+		defer lock.Release()
+		if v, ok, err := t.getRedis(ctx, key); ok || err != nil {
+			return v, HitRedis, err
+		}
+		v, err := fill(ctx, true)
 		return v, HitLoad, err
 	}
 
@@ -96,7 +186,7 @@ func (t *ReadThrough[T]) Get(ctx context.Context, key string, load Loader[T]) (T
 			return hitResult{v: v, lvl: HitRedis}, ok, nil
 		},
 		func(ctx context.Context) (hitResult, error) {
-			v, err := t.loadAndFill(ctx, key, load)
+			v, err := fill(ctx, true)
 			return hitResult{v: v, lvl: HitLoad}, err
 		},
 	)
@@ -128,19 +218,22 @@ func (t *ReadThrough[T]) getRedis(ctx context.Context, key string) (T, bool, err
 }
 
 // loadAndFill 执行回源，并在返回前完成全部缓存写入。
-func (t *ReadThrough[T]) loadAndFill(ctx context.Context, key string, load Loader[T]) (T, error) {
+func (t *ReadThrough[T]) loadAndFill(ctx context.Context, key string, load Loader[T], cacheable bool) (T, error) {
 	var zero T
 	v, found, err := load(ctx)
 	if err != nil {
 		return zero, err
 	}
 	if !found {
-		if t.NullSentinel != "" && t.Redis != nil && t.NullTTL != nil {
+		if cacheable && t.NullSentinel != "" && t.NullTTL != nil {
 			if setErr := t.Redis.Set(ctx, key, t.NullSentinel, t.NullTTL()).Err(); setErr != nil {
 				t.logWarn("read-through: set null sentinel failed", key, setErr)
 			}
 		}
 		return zero, ErrNullCached
+	}
+	if !cacheable || t.TTL == nil {
+		return v, nil
 	}
 
 	raw, encErr := t.Encode(v)
@@ -149,10 +242,8 @@ func (t *ReadThrough[T]) loadAndFill(ctx context.Context, key string, load Loade
 		t.logWarn("read-through: encode for cache failed", key, encErr)
 		return v, nil
 	}
-	if t.Redis != nil && t.TTL != nil {
-		if setErr := t.Redis.Set(ctx, key, raw, t.TTL()).Err(); setErr != nil {
-			t.logWarn("read-through: set Redis failed", key, setErr)
-		}
+	if setErr := t.Redis.Set(ctx, key, raw, t.TTL()).Err(); setErr != nil {
+		t.logWarn("read-through: set Redis failed", key, setErr)
 	}
 	return v, nil
 }

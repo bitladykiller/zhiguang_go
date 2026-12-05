@@ -73,6 +73,15 @@
   flex: 1;
 }
 
+.editImages {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  color: var(--gold-300);
+  font-size: 13px;
+}
+
 .tags {
   display: flex;
   flex-wrap: wrap;

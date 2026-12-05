@@ -10,6 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/pkg/config"
@@ -52,6 +53,7 @@ type KnowPostDetailService struct {
 	counter detailEngagement
 	logger  *zap.Logger
 	cfg     *config.KnowPostConfig
+	miss    *cache.MissPolicy
 }
 
 // NewKnowPostDetailService 创建详情读取服务。counter/hotKey/bloom 均可为 nil（对应能力降级）。
@@ -75,6 +77,7 @@ func NewKnowPostDetailService(
 		counter: counter,
 		logger:  logger,
 		cfg:     cfg,
+		miss:    cache.NewMissPolicy(16),
 	}
 }
 
@@ -107,7 +110,8 @@ func (s *KnowPostDetailService) versions() *cache.Versions {
 // GetDetail 返回知文详情，并补充当前用户维度的点赞/收藏状态。
 func (s *KnowPostDetailService) GetDetail(ctx context.Context, id uint64, currentUserID *uint64) (*KnowPostDetailResponse, error) {
 	p := s.detailCacheTTLValues()
-	pageKey := detailPageKey(id, s.versions().Get(ctx, detailVersionKey(id)))
+	generation, versionErr := s.versions().Lookup(ctx, detailVersionKey(id))
+	pageKey := detailPageKey(id, generation)
 
 	cached := &cache.ReadThrough[*KnowPostDetailResponse]{
 		Redis:  s.redis,
@@ -138,14 +142,18 @@ func (s *KnowPostDetailService) GetDetail(ctx context.Context, id uint64, curren
 		LockKey:     lockKeyFor(pageKey),
 		LockOptions: knowPostLockOptions(),
 		LockRetry:   knowPostLockRetryInterval,
+		Policy:      s.miss,
+	}
+	if versionErr != nil {
+		cached.Redis = nil
+		cached.PreLoad = nil
 	}
 
-	var privateDetail *KnowPostDetailResponse
 	resp, hit, err := cached.Get(ctx, pageKey, func(ctx context.Context) (*KnowPostDetailResponse, bool, error) {
 		if s.repo == nil {
 			return nil, false, nil // 视为不存在：写哨兵，保持零依赖单测语义
 		}
-		v, isPublic, loadErr := s.queryDetailFromDB(ctx, id, currentUserID)
+		v, isPublic, loadErr := s.queryDetailFromDB(ctx, id)
 		if loadErr != nil {
 			if errors.Is(loadErr, errcode.ErrNotFound) {
 				return nil, false, nil // 触发空值哨兵
@@ -157,36 +165,47 @@ func (s *KnowPostDetailService) GetDetail(ctx context.Context, id uint64, curren
 			s.bloom.AddUint64(ctx, id)
 		}
 		if !isPublic {
-			privateDetail = v
-			return nil, false, errPrivateDetail
+			return nil, false, &privateDetail{value: v}
 		}
 		s.fillCounts(ctx, v)
 		return v, true, nil
 	})
 
+	var private *privateDetail
 	switch {
 	case errors.Is(err, cache.ErrNullCached):
 		return nil, errcode.ErrNotFound.WithMsg("content not found")
-	case errors.Is(err, errPrivateDetail):
-		s.fillCounts(ctx, privateDetail)
-		return s.enrichDetail(ctx, privateDetail, currentUserID, false), nil
+	case errors.As(err, &private):
+		if currentUserID == nil || strconv.FormatUint(*currentUserID, 10) != private.value.AuthorID {
+			return nil, errcode.ErrForbidden.WithMsg("no permission to view")
+		}
+		value := *private.value
+		s.fillCounts(ctx, &value)
+		return s.enrichDetail(ctx, &value, currentUserID, false), nil
 	case err != nil:
 		return nil, err
 	}
 
-	s.recordHotKeyAndExtendTTL(ctx, id, pageKey)
+	if versionErr == nil {
+		s.recordHotKeyAndExtendTTL(ctx, id, pageKey)
+	}
 
 	// Redis 命中的载荷携带的是写缓存那一刻的计数，可能已过期 → 刷新；
 	// 回源刚查过计数，无需刷新。
-	return s.enrichDetail(ctx, resp, currentUserID, hit == cache.HitRedis), nil
+	value := *resp
+	return s.enrichDetail(ctx, &value, currentUserID, hit == cache.HitRedis), nil
 }
 
-var errPrivateDetail = errors.New("detail is not shared")
+type privateDetail struct {
+	value *KnowPostDetailResponse
+}
+
+func (*privateDetail) Error() string { return "detail is not shared" }
 
 // queryDetailFromDB 回源查询并做状态/权限判定。
-func (s *KnowPostDetailService) queryDetailFromDB(ctx context.Context, id uint64, currentUserID *uint64) (*KnowPostDetailResponse, bool, error) {
+func (s *KnowPostDetailService) queryDetailFromDB(ctx context.Context, id uint64) (*KnowPostDetailResponse, bool, error) {
 	row, err := s.repo.FindDetailByID(ctx, id)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, false, err
 	}
 	if row == nil || row.Status == KnowPostStatusDeleted {
@@ -194,16 +213,16 @@ func (s *KnowPostDetailService) queryDetailFromDB(ctx context.Context, id uint64
 	}
 
 	isPublic := row.Status == KnowPostStatusPublished && row.Visible == KnowPostVisibilityPublic
-	isOwner := currentUserID != nil && *currentUserID == row.CreatorID
-	if !isPublic && !isOwner {
-		return nil, false, errcode.ErrForbidden.WithMsg("no permission to view")
+	legacyURL := row.ContentURL
+	if row.Body != nil {
+		legacyURL = nil
 	}
-
 	return &KnowPostDetailResponse{
 		ID:             strconv.FormatUint(row.ID, 10),
 		Title:          row.Title,
 		Description:    row.Description,
-		ContentURL:     row.ContentURL,
+		ContentURL:     legacyURL,
+		Body:           row.Body,
 		Images:         jsonutil.ParseStringArray(row.ImgUrls),
 		Tags:           jsonutil.ParseStringArray(row.Tags),
 		AuthorID:       strconv.FormatUint(row.CreatorID, 10),

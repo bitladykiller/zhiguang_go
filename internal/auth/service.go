@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/pkg/config"
 	"github.com/zhiguang/app/pkg/errcode"
@@ -25,15 +27,9 @@ var (
 	emailRegex = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
 )
 
-// AuthService 编排整个鉴权域的业务流程：
-// 包括发送验证码、注册、登录、刷新令牌、登出、重置密码、读取当前用户信息。
-//
-// 设计模式：
-//   - Facade：对 JwtService、VerificationService、仓储等依赖提供统一业务入口
-//   - Strategy：同一个登录接口同时支持密码登录和验证码登录两种策略
+// AuthService 编排账号认证与会话管理。
 type AuthService struct {
 	repo                 *AuthRepository
-	verifSvc             *VerificationService
 	jwtSvc               *JwtService
 	tokenStore           RefreshTokenStore
 	redis                *redis.Client
@@ -44,10 +40,8 @@ type AuthService struct {
 	logger               *zap.Logger
 }
 
-// NewAuthService 使用完整依赖创建 AuthService。
 func NewAuthService(
 	repo *AuthRepository,
-	verifSvc *VerificationService,
 	jwtSvc *JwtService,
 	tokenStore RefreshTokenStore,
 	redisClient *redis.Client,
@@ -59,7 +53,6 @@ func NewAuthService(
 	}
 	return &AuthService{
 		repo:                 repo,
-		verifSvc:             verifSvc,
 		jwtSvc:               jwtSvc,
 		tokenStore:           tokenStore,
 		redis:                redisClient,
@@ -71,39 +64,7 @@ func NewAuthService(
 	}
 }
 
-// SendCode 发送验证码。
-func (s *AuthService) SendCode(ctx context.Context, req *SendCodeRequest) (SendCodeResponse, error) {
-	normalized := normalizeIdentifier(req.IdentifierType, req.Identifier)
-	if err := validateIdentifier(req.IdentifierType, normalized); err != nil {
-		return SendCodeResponse{}, errcode.ErrBadRequest.WithMsg(err.Error())
-	}
-
-	exists := s.repo.IdentifierExists(ctx, req.IdentifierType, normalized)
-	switch req.Scene {
-	case SceneRegister:
-		if exists {
-			return SendCodeResponse{}, errcode.ErrIdentifierExists
-		}
-	case SceneLogin, SceneResetPassword:
-		if !exists {
-			return SendCodeResponse{}, errcode.ErrIdentifierNotFound
-		}
-	}
-
-	result, err := s.verifSvc.SendCode(ctx, req.Scene, normalized)
-	if err != nil {
-		s.logger.Error("发送验证码失败", zap.String("scene", string(req.Scene)), zap.String("identifier", normalized), zap.Error(err))
-		return SendCodeResponse{}, errcode.ErrInternal.WithMsg("发送验证码失败")
-	}
-
-	return SendCodeResponse{
-		Identifier:    result.Identifier,
-		Scene:         result.Scene,
-		ExpireSeconds: result.ExpireSeconds,
-	}, nil
-}
-
-// Register 注册新用户。
+// Register 创建账号并签发令牌。
 func (s *AuthService) Register(ctx context.Context, req *RegisterRequest, clientInfo ClientInfo) (AuthResponse, error) {
 	if !req.AgreeTerms {
 		return AuthResponse{}, errcode.ErrTermsNotAccepted
@@ -114,32 +75,24 @@ func (s *AuthService) Register(ctx context.Context, req *RegisterRequest, client
 		return AuthResponse{}, errcode.ErrBadRequest.WithMsg(err.Error())
 	}
 
+	if err := validatePassword(req.Password, s.cfg.Password); err != nil {
+		return AuthResponse{}, errcode.ErrBadRequest.WithMsg(err.Error())
+	}
+
 	if s.repo.IdentifierExists(ctx, req.IdentifierType, normalized) {
 		return AuthResponse{}, errcode.ErrIdentifierExists
 	}
 
-	checkResult := s.verifSvc.Verify(ctx, SceneRegister, normalized, req.Code)
-	if err := ensureVerificationSuccess(checkResult); err != nil {
-		return AuthResponse{}, err
+	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), s.cfg.Password.BcryptCost)
+	if err != nil {
+		s.logger.Error("密码哈希失败", zap.Error(err))
+		return AuthResponse{}, errcode.ErrInternal.WithMsg("密码哈希失败")
 	}
-
-	var passwordHash *string
-	if req.Password != "" {
-		if err := validatePassword(req.Password, s.cfg.Password); err != nil {
-			return AuthResponse{}, errcode.ErrBadRequest.WithMsg(err.Error())
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), s.cfg.Password.BcryptCost)
-		if err != nil {
-			s.logger.Error("密码哈希失败", zap.String("identifier", normalized), zap.Error(err))
-			return AuthResponse{}, errcode.ErrInternal.WithMsg("密码哈希失败")
-		}
-		h := string(hash)
-		passwordHash = &h
-	}
+	passwordHash := string(hash)
 
 	user := &User{
 		Nickname:     generateNickname(s.logger),
-		PasswordHash: passwordHash,
+		PasswordHash: &passwordHash,
 	}
 	switch req.IdentifierType {
 	case IdentifierPhone:
@@ -149,6 +102,9 @@ func (s *AuthService) Register(ctx context.Context, req *RegisterRequest, client
 	}
 
 	if err := s.repo.CreateUser(ctx, user); err != nil {
+		if errors.Is(err, gorm.ErrDuplicatedKey) {
+			return AuthResponse{}, errcode.ErrIdentifierExists
+		}
 		s.logger.Error("创建用户失败", zap.String("identifier", normalized), zap.Error(err))
 		return AuthResponse{}, errcode.ErrInternal.WithMsg("创建用户失败")
 	}
@@ -171,7 +127,7 @@ func (s *AuthService) Register(ctx context.Context, req *RegisterRequest, client
 	}, nil
 }
 
-// Login 用户登录。支持密码登录和验证码登录两种方式。
+// Login 校验账号密码并签发令牌。
 func (s *AuthService) Login(ctx context.Context, req *LoginRequest, clientInfo ClientInfo) (AuthResponse, error) {
 	normalized := normalizeIdentifier(req.IdentifierType, req.Identifier)
 	if err := validateIdentifier(req.IdentifierType, normalized); err != nil {
@@ -184,24 +140,10 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest, clientInfo C
 		return AuthResponse{}, errcode.ErrIdentifierNotFound
 	}
 
-	channel := ChannelPassword
-	if req.Code != "" {
-		channel = ChannelCode
-		checkResult := s.verifSvc.Verify(ctx, SceneLogin, normalized, req.Code)
-		if vErr := ensureVerificationSuccess(checkResult); vErr != nil {
-			s.recordLoginLog(ctx, user.ID, normalized, channel, LoginStatusFailed, clientInfo)
-			return AuthResponse{}, vErr
-		}
-	} else {
-		if req.Password == "" || user.PasswordHash == nil {
-			s.recordLoginLog(ctx, user.ID, normalized, channel, LoginStatusFailed, clientInfo)
-			return AuthResponse{}, errcode.ErrInvalidCredentials
-		}
-		if cmpErr := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(req.Password)); cmpErr != nil {
-			s.logger.Warn("密码登录失败：密码不匹配", zap.Uint64("userID", user.ID), zap.String("identifier", normalized), zap.String("ip", clientInfo.IP), zap.Error(cmpErr))
-			s.recordLoginLog(ctx, user.ID, normalized, channel, LoginStatusFailed, clientInfo)
-			return AuthResponse{}, errcode.ErrInvalidCredentials
-		}
+	if req.Password == "" || user.PasswordHash == nil ||
+		bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(req.Password)) != nil {
+		s.recordLoginLog(ctx, user.ID, normalized, ChannelPassword, LoginStatusFailed, clientInfo)
+		return AuthResponse{}, errcode.ErrInvalidCredentials
 	}
 
 	tokenPair, err := s.jwtSvc.IssueTokenPair(user)
@@ -214,7 +156,7 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest, clientInfo C
 		s.logger.Error("持久化刷新令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
 		return AuthResponse{}, errcode.ErrInternal.WithMsg("持久化刷新令牌失败")
 	}
-	s.recordLoginLog(ctx, user.ID, normalized, channel, LoginStatusSuccess, clientInfo)
+	s.recordLoginLog(ctx, user.ID, normalized, ChannelPassword, LoginStatusSuccess, clientInfo)
 
 	return AuthResponse{
 		User:  mapUserToResponse(user),
@@ -222,7 +164,8 @@ func (s *AuthService) Login(ctx context.Context, req *LoginRequest, clientInfo C
 	}, nil
 }
 
-// Refresh 刷新令牌对（使用 refresh token 换取新的 access token + refresh token）。
+// Refresh 按用户加锁，串行校验并轮换刷新令牌。
+// 旧令牌先吊销，后续签发或持久化失败时，客户端需要重新登录。
 func (s *AuthService) Refresh(ctx context.Context, req *TokenRefreshRequest) (AuthResponse, error) {
 	claims, err := s.jwtSvc.ValidateToken(req.RefreshToken)
 	if err != nil {
@@ -282,52 +225,7 @@ func (s *AuthService) Logout(ctx context.Context, req *TokenRefreshRequest) {
 	}
 }
 
-// ResetPassword 重置密码。需要先通过验证码验证身份。
-func (s *AuthService) ResetPassword(ctx context.Context, req *PasswordResetRequest) error {
-	normalized := normalizeIdentifier(req.IdentifierType, req.Identifier)
-	if err := validateIdentifier(req.IdentifierType, normalized); err != nil {
-		return errcode.ErrBadRequest.WithMsg(err.Error())
-	}
-
-	user, err := s.repo.FindUserByIdentifier(ctx, req.IdentifierType, normalized)
-	if err != nil {
-		s.logger.Warn("重置密码查找用户失败", zap.String("identifier", normalized), zap.Error(err))
-		return errcode.ErrIdentifierNotFound
-	}
-
-	checkResult := s.verifSvc.Verify(ctx, SceneResetPassword, normalized, req.Code)
-	if vErr := ensureVerificationSuccess(checkResult); vErr != nil {
-		return vErr
-	}
-
-	if pwErr := validatePassword(req.NewPassword, s.cfg.Password); pwErr != nil {
-		return errcode.ErrBadRequest.WithMsg(pwErr.Error())
-	}
-
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), s.cfg.Password.BcryptCost)
-	if err != nil {
-		s.logger.Error("密码哈希失败", zap.Error(err))
-		return errcode.ErrInternal.WithMsg("密码哈希失败")
-	}
-
-	_, release, appErr := s.acquireRefreshSessionLock(ctx, user.ID)
-	if appErr != nil {
-		return appErr
-	}
-	defer release()
-
-	if err := s.repo.UpdatePassword(ctx, user.ID, string(hash)); err != nil {
-		s.logger.Error("更新密码失败", zap.Uint64("userID", user.ID), zap.Error(err))
-		return errcode.ErrInternal.WithMsg("更新密码失败")
-	}
-	if err := s.tokenStore.RevokeAll(ctx, user.ID); err != nil {
-		s.logger.Error("吊销刷新令牌失败", zap.Uint64("userID", user.ID), zap.Error(err))
-		return errcode.ErrInternal.WithMsg("吊销刷新令牌失败")
-	}
-	return nil
-}
-
-// acquireRefreshSessionLock 获取用户 refresh token 会话锁。
+// acquireRefreshSessionLock 获取用户会话刷新锁。
 func (s *AuthService) acquireRefreshSessionLock(ctx context.Context, userID uint64) (*redislock.Lock, context.CancelFunc, error) {
 	if s.redis == nil {
 		return nil, nil, errcode.ErrInternal.WithMsg("Redis 客户端不可用")
@@ -370,6 +268,13 @@ func (s *AuthService) CurrentUser(ctx context.Context, userID uint64) (AuthUserR
 }
 
 // recordLoginLog 写入登录审计日志（异步、失败不阻塞主流程）。
+//
+// 参数：
+//   - userID: 用户 ID（登录失败时可能为 0）
+//   - identifier: 登录使用的标识（手机号/邮箱）
+//   - channel: 登录渠道（PASSWORD / REGISTER）
+//   - status: 登录结果（SUCCESS / FAILED）
+//   - client: 客户端 IP 和 User-Agent
 func (s *AuthService) recordLoginLog(ctx context.Context, userID uint64, identifier, channel, status string, client ClientInfo) {
 	log := LoginLog{
 		Identifier: identifier,
@@ -392,7 +297,7 @@ func (s *AuthService) recordLoginLog(ctx context.Context, userID uint64, identif
 // 纯函数
 // ============================================================================
 
-// validateIdentifier 校验用户标识格式是否合法。
+// validateIdentifier 根据标识类型校验规范化后的手机号或邮箱。
 func validateIdentifier(idType IdentifierType, identifier string) error {
 	switch idType {
 	case IdentifierPhone:
@@ -403,12 +308,17 @@ func validateIdentifier(idType IdentifierType, identifier string) error {
 		if !emailRegex.MatchString(identifier) {
 			return fmt.Errorf("邮箱格式无效")
 		}
+	default:
+		return fmt.Errorf("账号类型无效")
 	}
 	return nil
 }
 
-// validatePassword 校验密码是否满足强度策略。
+// validatePassword 校验最小长度，并要求密码包含字母和数字。
 func validatePassword(password string, cfg config.PasswordConfig) error {
+	if len(password) > 72 {
+		return fmt.Errorf("密码不能超过 72 字节")
+	}
 	if len(password) < cfg.MinLength {
 		return fmt.Errorf("密码长度至少为 %d 个字符", cfg.MinLength)
 	}
@@ -439,24 +349,7 @@ func normalizeIdentifier(idType IdentifierType, identifier string) string {
 	return identifier
 }
 
-// ensureVerificationSuccess 将验证码校验结果转换为业务错误。
-func ensureVerificationSuccess(result *VerificationCheckResult) error {
-	if result.Success {
-		return nil
-	}
-	switch result.Status {
-	case StatusNotFound, StatusExpired:
-		return errcode.ErrVerificationNotFound
-	case StatusMismatch:
-		return errcode.ErrVerificationMismatch
-	case StatusTooManyAttempts:
-		return errcode.ErrVerificationTooManyAttempts
-	default:
-		return errcode.ErrVerificationNotFound
-	}
-}
-
-// generateNickname 生成随机昵称。
+// generateNickname 生成带随机字母数字后缀的默认昵称。
 func generateNickname(logger *zap.Logger) string {
 	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
 	suffix := make([]byte, 8)

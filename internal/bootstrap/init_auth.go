@@ -1,17 +1,17 @@
 package bootstrap
 
 import (
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/auth"
 	"github.com/zhiguang/app/pkg/config"
 )
 
-// initAuth 创建鉴权模块的完整服务栈。
+// initAuth 装配账号鉴权和 JWT 会话管理。
 func initAuth(
-	db *sqlx.DB,
+	db *gorm.DB,
 	redisClient *redis.Client,
 	cfg *config.Config,
 	logger *zap.Logger,
@@ -21,10 +21,9 @@ func initAuth(
 		return nil, nil, err
 	}
 
-	verifSvc := auth.NewVerificationService(redisClient, &cfg.Auth.Verification, logger)
 	tokenStore := auth.NewRedisRefreshTokenStore(redisClient, logger)
 	authRepo := auth.NewAuthRepository(db, logger)
-	authSvc := auth.NewAuthService(authRepo, verifSvc, jwtSvc, tokenStore, redisClient, &cfg.Auth, logger)
+	authSvc := auth.NewAuthService(authRepo, jwtSvc, tokenStore, redisClient, &cfg.Auth, logger)
 	authHandler := auth.NewAuthHandler(authSvc, jwtSvc)
 
 	return authHandler, jwtSvc, nil

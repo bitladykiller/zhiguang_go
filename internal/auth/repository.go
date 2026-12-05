@@ -2,10 +2,11 @@ package auth
 
 import (
 	"context"
-	"database/sql"
+	"errors"
 
-	"github.com/jmoiron/sqlx"
+	"github.com/go-sql-driver/mysql"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 const authUserSelectColumns = `
@@ -13,56 +14,39 @@ const authUserSelectColumns = `
 	FROM users
 `
 
-// AuthRepository 封装鉴权领域的数据访问操作。
-//
-// 提供以下能力：
-//   - 创建用户（INSERT users）
-//   - 通过 ID 或标识（手机号/邮箱）查询用户
-//   - 检查标识是否已存在
-//   - 更新密码
-//   - 记录登录审计日志
+// AuthRepository 管理账号与登录审计。
 type AuthRepository struct {
-	db     sqlx.ExtContext
+	db     *gorm.DB
 	logger *zap.Logger
 }
 
 // NewAuthRepository 创建 AuthRepository 实例。
-func NewAuthRepository(db sqlx.ExtContext, logger *zap.Logger) *AuthRepository {
+func NewAuthRepository(db *gorm.DB, logger *zap.Logger) *AuthRepository {
 	if logger == nil {
 		logger = zap.L()
 	}
 	return &AuthRepository{db: db, logger: logger}
 }
 
-// WithDB 克隆绑定到指定 sqlx 句柄的新仓储实例，用于事务上下文。
-func (r *AuthRepository) WithDB(db sqlx.ExtContext) *AuthRepository {
+// WithDB binds a repository to the supplied database or transaction.
+func (r *AuthRepository) WithDB(db *gorm.DB) *AuthRepository {
 	return &AuthRepository{db: db, logger: r.logger}
 }
 
-// CreateUser 在数据库中创建新用户记录。
+// CreateUser inserts the registration fields and sets the generated ID.
 func (r *AuthRepository) CreateUser(ctx context.Context, user *User) error {
-	result, err := sqlx.NamedExecContext(ctx, r.db, `
-INSERT INTO users (
-    phone, email, password_hash, nickname, avatar, bio, zg_id, gender, birthday, school, tags_json
-) VALUES (
-    :phone, :email, :password_hash, :nickname, :avatar, :bio, :zg_id, :gender, :birthday, :school, :tags_json
-)`, user)
-	if err != nil {
-		return err
+	err := r.db.WithContext(ctx).Select("Phone", "Email", "PasswordHash", "Nickname", "Avatar", "Bio", "ZgID", "Gender", "Birthday", "School", "TagsJSON").Create(user).Error
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+		return gorm.ErrDuplicatedKey
 	}
-
-	insertID, err := result.LastInsertId()
-	if err != nil {
-		return err
-	}
-	user.ID = uint64(insertID)
-	return nil
+	return err
 }
 
 // FindUserByID 根据主键 ID 查询用户信息。
 func (r *AuthRepository) FindUserByID(ctx context.Context, id uint64) (*User, error) {
 	var user User
-	if err := sqlx.GetContext(ctx, r.db, &user, authUserSelectColumns+" WHERE id = ?", id); err != nil {
+	if err := r.db.WithContext(ctx).Raw(authUserSelectColumns+" WHERE id = ?", id).Take(&user).Error; err != nil {
 		return nil, err
 	}
 	return &user, nil
@@ -74,11 +58,11 @@ func (r *AuthRepository) FindUserByIdentifier(ctx context.Context, idType Identi
 	var err error
 	switch idType {
 	case IdentifierPhone:
-		err = sqlx.GetContext(ctx, r.db, &user, authUserSelectColumns+" WHERE phone = ? LIMIT 1", identifier)
+		err = r.db.WithContext(ctx).Raw(authUserSelectColumns+" WHERE phone = ? LIMIT 1", identifier).Take(&user).Error
 	case IdentifierEmail:
-		err = sqlx.GetContext(ctx, r.db, &user, authUserSelectColumns+" WHERE email = ? LIMIT 1", identifier)
+		err = r.db.WithContext(ctx).Raw(authUserSelectColumns+" WHERE email = ? LIMIT 1", identifier).Take(&user).Error
 	default:
-		return nil, sql.ErrNoRows
+		return nil, gorm.ErrRecordNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -92,9 +76,9 @@ func (r *AuthRepository) IdentifierExists(ctx context.Context, idType Identifier
 	var err error
 	switch idType {
 	case IdentifierPhone:
-		err = sqlx.GetContext(ctx, r.db, &count, "SELECT COUNT(1) FROM users WHERE phone = ?", identifier)
+		err = r.db.WithContext(ctx).Raw("SELECT COUNT(1) FROM users WHERE phone = ?", identifier).Scan(&count).Error
 	case IdentifierEmail:
-		err = sqlx.GetContext(ctx, r.db, &count, "SELECT COUNT(1) FROM users WHERE email = ?", identifier)
+		err = r.db.WithContext(ctx).Raw("SELECT COUNT(1) FROM users WHERE email = ?", identifier).Scan(&count).Error
 	default:
 		return false
 	}
@@ -104,18 +88,9 @@ func (r *AuthRepository) IdentifierExists(ctx context.Context, idType Identifier
 	return count > 0
 }
 
-// UpdatePassword 更新指定用户的密码哈希值。
-func (r *AuthRepository) UpdatePassword(ctx context.Context, id uint64, passwordHash string) error {
-	_, err := r.db.ExecContext(ctx, "UPDATE users SET password_hash = ? WHERE id = ?", passwordHash, id)
-	return err
-}
-
-// RecordLoginLog 记录登录审计日志到数据库。
+// RecordLoginLog records an audit entry without blocking authentication on failure.
 func (r *AuthRepository) RecordLoginLog(ctx context.Context, log *LoginLog) {
-	_, err := sqlx.NamedExecContext(ctx, r.db, `
-INSERT INTO login_logs (user_id, identifier, channel, ip, user_agent, status)
-VALUES (:user_id, :identifier, :channel, :ip, :user_agent, :status)
-`, log)
+	err := r.db.WithContext(ctx).Select("UserID", "Identifier", "Channel", "IP", "UserAgent", "Status").Create(log).Error
 	if err != nil {
 		r.logger.Warn("记录登录日志失败", zap.Error(err))
 	}

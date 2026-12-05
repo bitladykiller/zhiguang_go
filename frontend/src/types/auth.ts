@@ -2,8 +2,6 @@ import type { User } from "@/types/domain";
 
 export type IdentifierType = "PHONE" | "EMAIL";
 
-export type VerificationScene = "REGISTER" | "LOGIN" | "RESET_PASSWORD";
-
 export type ApiResponse<T> = {
   code: number;
   message: string;
@@ -35,12 +33,6 @@ export type AuthResponse = {
   token: TokenResponse;
 };
 
-export type SendCodeResponse = {
-  identifier: string;
-  scene: VerificationScene;
-  expire_seconds: number;
-};
-
 export type StoredTokenSession = {
   accessToken: string;
   accessTokenExpiresAt: string;
@@ -56,7 +48,6 @@ export type LoginInput = {
 export type RegisterInput = {
   account: string;
   password: string;
-  code: string;
 };
 
 export type AuthSession = {

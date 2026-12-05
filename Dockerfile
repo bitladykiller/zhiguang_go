@@ -26,6 +26,9 @@ COPY . .
 
 # --- [应用编译] --- //
 RUN go build -ldflags="-s -w" -o /build/server ./cmd/server
+RUN go build -ldflags="-s -w" -o /build/replay-outbox ./cmd/replay-outbox
+RUN go build -ldflags="-s -w" -o /build/rebuild-search ./cmd/rebuild-search
+RUN go build -ldflags="-s -w" -o /build/canal-bridge ./cmd/canal-bridge
 
 # Stage 2 — 运行
 FROM alpine:3.21
@@ -33,14 +36,19 @@ FROM alpine:3.21
 ARG ALPINE_REPO=https://mirrors.aliyun.com/alpine
 
 RUN sed -i "s#https\\?://dl-cdn.alpinelinux.org/alpine#${ALPINE_REPO}#g" /etc/apk/repositories && \
-    apk add --no-cache ca-certificates tzdata && \
+    apk add --no-cache ca-certificates tzdata ffmpeg && \
     cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
     echo "Asia/Shanghai" > /etc/timezone
 
 WORKDIR /app
 
 COPY --from=builder /build/server .
+COPY --from=builder /build/replay-outbox .
+COPY --from=builder /build/rebuild-search .
+COPY --from=builder /build/canal-bridge .
 COPY config/ ./config/
+# 应用启动时执行文件迁移；运行镜像必须携带迁移文件，不能只在构建阶段存在。
+COPY db/migrations/ ./db/migrations/
 
 EXPOSE 8080
 

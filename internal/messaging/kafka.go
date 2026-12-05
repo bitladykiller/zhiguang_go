@@ -31,12 +31,13 @@ const (
 	defaultWriteTimeout      = 30 * time.Second
 )
 
-// NewKafkaWriter 创建一个 Kafka Writer，默认用于计数事件 topic。
+// NewKafkaWriter 创建同步写入计数事件主题的 Kafka 生产者。
 func NewKafkaWriter(cfg *config.KafkaConfig) *kafka.Writer {
 	return NewTopicWriter(cfg, cfg.Topics.CounterEvents, false)
 }
 
-// NewTopicWriter 为指定 topic 创建 Kafka Writer。
+// NewTopicWriter 创建指定主题的生产者，写入需要 ISR 副本确认。
+// Outbox 主题按消息键分区，并使用独立的重试策略。
 func NewTopicWriter(cfg *config.KafkaConfig, topic string, async bool) *kafka.Writer {
 	writer := &kafka.Writer{
 		Addr:     kafka.TCP(cfg.Brokers...),
@@ -56,6 +57,7 @@ func NewTopicWriter(cfg *config.KafkaConfig, topic string, async bool) *kafka.Wr
 	globalMaxAttempts := cfg.MaxAttempts
 
 	if topic == outbox.CanalOutboxTopic {
+		writer.Balancer = &kafka.Hash{}
 		// outbox 事件是异步同步链路源头，显式要求 ISR 全确认并保留默认级别的重试能力。
 		writer.RequiredAcks = kafka.RequireAll
 		writer.MaxAttempts = outboxWriterMaxAttempts
@@ -78,12 +80,13 @@ func NewTopicWriter(cfg *config.KafkaConfig, topic string, async bool) *kafka.Wr
 	return writer
 }
 
-// NewKafkaReader 为给定 topic 创建 Kafka Reader（使用默认 consumer group）。
+// NewKafkaReader 使用配置中的默认消费者组创建 Reader。
 func NewKafkaReader(cfg *config.KafkaConfig, topic string) *kafka.Reader {
 	return NewKafkaReaderWithGroup(cfg, topic, cfg.ConsumerGroup)
 }
 
-// NewKafkaReaderWithGroup 为指定 topic 和 consumer group 创建 Kafka Reader。
+// NewKafkaReaderWithGroup 创建指定主题和消费者组的 Reader。
+// 增大最小抓取批次可减少请求次数，也可能增加低流量时的等待。
 func NewKafkaReaderWithGroup(cfg *config.KafkaConfig, topic, groupID string) *kafka.Reader {
 	config := kafka.ReaderConfig{
 		Brokers:  cfg.Brokers,
@@ -101,8 +104,8 @@ func NewKafkaReaderWithGroup(cfg *config.KafkaConfig, topic, groupID string) *ka
 	return kafka.NewReader(config)
 }
 
-// NewKafkaReaderWithGroupFromLatest 与 NewKafkaReaderWithGroup 相同，
-// 但**新消费者组**从分区最新位点起消费（kafka.LastOffset）。
+// NewKafkaReaderWithGroupFromLatest 让无已提交位点的组从最新位置消费。
+// 扩散消费者借此避免把保留期内的旧帖重新推入收件箱。
 func NewKafkaReaderWithGroupFromLatest(cfg *config.KafkaConfig, topic, groupID string) *kafka.Reader {
 	c := kafka.ReaderConfig{
 		Brokers:     cfg.Brokers,

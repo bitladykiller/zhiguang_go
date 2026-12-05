@@ -48,7 +48,7 @@ type Bridge struct {
 	logger *zap.Logger
 }
 
-// NewBridge 创建 Canal 桥接器实例。
+// NewBridge 创建 Canal 桥接器。功能关闭、配置为空或缺少 Writer 时返回 nil。
 func NewBridge(cfg *config.CanalConfig, writer *kafka.Writer, logger *zap.Logger) *Bridge {
 	if cfg == nil || !cfg.Enabled || writer == nil {
 		return nil
@@ -76,7 +76,8 @@ func (b *Bridge) idleTimeoutMs() int32 {
 	return defaultCanalIdleTimeoutMs
 }
 
-// Start 持续连接 Canal 并将 outbox 表变更写入 Kafka。
+// Start 阻塞运行 Canal 桥接，连接失败后按配置间隔重试。
+// 上下文取消时退出并关闭 Kafka Writer。
 func (b *Bridge) Start(ctx context.Context) {
 	if b == nil {
 		return
@@ -98,7 +99,8 @@ func (b *Bridge) Start(ctx context.Context) {
 	}
 }
 
-// runOnce 建立一次 Canal 连接并持续轮询 binlog 变更，直到遇到不可恢复的错误。
+// runOnce 建立一次 Canal 订阅会话，并持续转发未确认的批次。
+// Kafka 写入成功后确认 Canal 位点，失败则回滚并重连。
 func (b *Bridge) runOnce(ctx context.Context) error {
 	connector := client.NewSimpleCanalConnector(
 		b.cfg.Host,
@@ -183,7 +185,7 @@ func (b *Bridge) forwardBatch(ctx context.Context, connector client.CanalConnect
 	return connector.Ack(batchID)
 }
 
-// maxInt 返回两个 int 中较大的一个，同时确保有效值至少为 1。
+// maxInt 在 value 为正数时返回 value，否则返回 fallback。
 func maxInt(value, fallback int) int {
 	if value > 0 {
 		return value

@@ -31,7 +31,9 @@ func (c *OutboxConsumer) Start(ctx context.Context) {
 }
 
 type RelationRowHandler struct {
-	Processor *EventProcessor
+	Processor interface {
+		Process(context.Context, RelationEvent) error
+	}
 }
 
 func (h *RelationRowHandler) HandleRow(ctx context.Context, row outbox.Row) error {
@@ -45,5 +47,6 @@ func (h *RelationRowHandler) HandleRow(ctx context.Context, row outbox.Row) erro
 	if err := json.Unmarshal(row.Payload, &evt); err != nil {
 		return err
 	}
+	evt.EventType = row.Type
 	return h.Processor.Process(ctx, evt)
 }

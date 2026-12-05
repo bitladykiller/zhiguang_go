@@ -49,7 +49,7 @@ const unwrapApiResponse = <T>(body: unknown, status?: number): T => {
 };
 
 const buildHeaders = (init: RequestJsonInit, accessToken: string | null): HeadersInit => ({
-  "Content-Type": "application/json",
+  ...(init.body instanceof Blob ? { "Content-Type": init.body.type || "application/octet-stream" } : { "Content-Type": "application/json" }),
   ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
   ...(init.headers ?? {})
 });
@@ -80,7 +80,7 @@ const refreshTokenPair = async (): Promise<boolean> => {
   }
 };
 
-const sendJson = async <T>(path: string, init: RequestJsonInit): Promise<T> => {
+const send = async (path: string, init: RequestJsonInit): Promise<Response> => {
   const { auth = true, retryOnUnauthorized = true, ...requestInit } = init;
   const accessToken = auth ? getAccessToken() : null;
 
@@ -92,10 +92,15 @@ const sendJson = async <T>(path: string, init: RequestJsonInit): Promise<T> => {
   if (resp.status === 401 && auth && retryOnUnauthorized && !path.includes("/auth/refresh")) {
     const refreshed = await refreshTokenPair();
     if (refreshed) {
-      return sendJson<T>(path, { ...init, retryOnUnauthorized: false });
+      return send(path, { ...init, retryOnUnauthorized: false });
     }
   }
 
+  return resp;
+};
+
+const sendJson = async <T>(path: string, init: RequestJsonInit): Promise<T> => {
+  const resp = await send(path, init);
   const body = await parseJsonBody(resp);
 
   if (!resp.ok) {
@@ -109,3 +114,9 @@ const sendJson = async <T>(path: string, init: RequestJsonInit): Promise<T> => {
 };
 
 export const requestJson = async <T>(path: string, init: RequestJsonInit = {}): Promise<T> => sendJson<T>(path, init);
+
+export const requestImage = async (path: string, signal: AbortSignal): Promise<Blob> => {
+  const response = await send(path, { signal });
+  if (!response.ok) throw new ApiError("图片加载失败", response.status);
+  return response.blob();
+};

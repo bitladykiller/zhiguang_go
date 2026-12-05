@@ -7,7 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// CorsMiddleware 返回一个处理跨域资源共享的 Gin 中间件。
+// CorsMiddleware 配置跨域访问。来源为空时允许任意来源，通配来源禁用凭据。
 func CorsMiddleware(origins []string) gin.HandlerFunc {
 	if len(origins) == 0 {
 		origins = []string{"*"}

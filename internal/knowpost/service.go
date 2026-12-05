@@ -7,9 +7,9 @@ import (
 
 	"github.com/zhiguang/app/pkg/idgen"
 
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/pkg/config"
@@ -25,7 +25,7 @@ func parseJSON[T any](data []byte) (T, error) {
 }
 
 // detailLayoutVer 定义知文详情缓存的布局版本号。
-const detailLayoutVer = 2
+const detailLayoutVer = 3
 
 // AuditLogger 定义审计日志接口。
 type AuditLogger interface {
@@ -39,20 +39,23 @@ type AuditLogger interface {
 // 三者依赖面几乎不相交，拆开后各自内聚（写侧不需要 hotKey/counter，
 // 读侧不需要 db/idGen/outbox），构造语义与测试边界都更清晰。
 type KnowPostService struct {
-	db    *sqlx.DB
+	db    *gorm.DB
 	repo  Repo
 	idGen *idgen.SnowflakeGenerator
 	redis *redis.Client
 	// bloom：写侧维护存在性过滤器——发布时 ADD、删除时 DEL；nil 表示关闭。
-	bloom     *cache.RedisBloom
-	ossCfg    *config.OssConfig
-	feedCache FeedCacheInvalidator
-	logger    *zap.Logger
-	auditLog  AuditLogger
-	cfg       *config.KnowPostConfig
+	bloom         *cache.RedisBloom
+	feedCache     FeedCacheInvalidator
+	logger        *zap.Logger
+	auditLog      AuditLogger
+	cfg           *config.KnowPostConfig
+	videosEnabled bool
 }
 
+func (s *KnowPostService) EnableVideos() { s.videosEnabled = true }
+
 const (
+	outboxTypeKnowPostContentUpdated    = "KnowPostContentUpdated"
 	outboxTypeKnowPostMetadataUpdated   = "KnowPostMetadataUpdated"
 	outboxTypeKnowPostPublished         = "KnowPostPublished"
 	outboxTypeKnowPostDeleted           = "KnowPostDeleted"
@@ -62,11 +65,10 @@ const (
 
 // NewKnowPostService 使用完整依赖创建知文服务实例。
 func NewKnowPostService(
-	db *sqlx.DB,
+	db *gorm.DB,
 	idGen *idgen.SnowflakeGenerator,
 	redisClient *redis.Client,
 	bloom *cache.RedisBloom,
-	ossCfg *config.OssConfig,
 	feedCache FeedCacheInvalidator,
 	logger *zap.Logger,
 	auditLog AuditLogger,
@@ -81,7 +83,6 @@ func NewKnowPostService(
 		idGen:     idGen,
 		redis:     redisClient,
 		bloom:     bloom,
-		ossCfg:    ossCfg,
 		feedCache: feedCache,
 		logger:    logger,
 		auditLog:  auditLog,

@@ -1,4 +1,4 @@
-import { Edit3, GraduationCap, Home, MoonStar, Search, UserRound } from "lucide-react";
+import { Bell, Edit3, GraduationCap, Home, MoonStar, Search, UserRound } from "lucide-react";
 import { NavLink, useNavigate } from "react-router-dom";
 import BrandMark from "@/components/BrandMark";
 import Constellation from "@/components/decor/Constellation";
@@ -72,6 +72,9 @@ const AppLayout = ({ children }: { children: React.ReactNode }) => {
             <time className={styles.date}>{todayLabel} · 宜夜读</time>
             {user ? (
               <div className={styles.userBox}>
+                <NavLink to="/notifications" aria-label="站内消息" title="站内消息" className={styles.messageLink}>
+                  <Bell size={19} aria-hidden="true" />
+                </NavLink>
                 <span className={styles.userAvatar}>{user.name.slice(0, 1)}</span>
                 <div className={styles.userMeta}>
                   <strong>{user.name}</strong>

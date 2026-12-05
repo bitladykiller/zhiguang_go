@@ -1,9 +1,9 @@
 package bootstrap
 
 import (
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/relation"
 	"github.com/zhiguang/app/pkg/config"
@@ -12,7 +12,7 @@ import (
 
 // initRelation 创建关系模块的完整服务栈。
 func initRelation(
-	db *sqlx.DB,
+	db *gorm.DB,
 	redisClient *redis.Client,
 	idGen *idgen.SnowflakeGenerator,
 	logger *zap.Logger,

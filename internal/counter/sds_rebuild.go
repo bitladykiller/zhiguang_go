@@ -23,7 +23,8 @@ import (
 	"github.com/zhiguang/app/pkg/redislock"
 )
 
-// rebuildSds 从位图重建 SDS 计数。
+// rebuildSds 在退避、限流和分布式锁保护下从位图重建 SDS。
+// 持锁后再次检查快照，避免重复重建。
 func (s *CounterService) rebuildSds(ctx context.Context, entityType, entityID string) (map[string]int32, error) {
 	sdsKey := SdsKey(entityType, entityID)
 

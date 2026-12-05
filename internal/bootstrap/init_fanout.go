@@ -14,7 +14,8 @@ import (
 	"github.com/zhiguang/app/pkg/config"
 )
 
-// initFanout 装配推拉结合的信息流扩散。
+// initFanout 装配推拉结合的时间线，并复用事务 Outbox 触发写扩散。
+// 未配置 Kafka 时省略扩散消费者。
 func initFanout(
 	redisClient redis.UniversalClient,
 	relSvc *relation.RelationService,

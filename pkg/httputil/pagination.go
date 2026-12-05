@@ -10,7 +10,7 @@ type Pagination struct {
 	Size int // 每页数量
 }
 
-// ParsePagination 从 Gin 查询参数中解析分页参数。
+// ParsePagination 读取页码和页大小，并将非正页码修正为 1。
 func ParsePagination(c *gin.Context, pageKey, sizeKey string, defaultPage, defaultSize int) Pagination {
 	page := QueryInt(c, pageKey, defaultPage)
 	size := QueryInt(c, sizeKey, defaultSize)
@@ -29,7 +29,7 @@ type LimitOffset struct {
 	Offset int // 偏移量
 }
 
-// ParseLimitOffset 从 Gin 查询参数中解析 limit/offset 风格的分页参数。
+// ParseLimitOffset 读取数量和偏移量，并归一化越界值。
 func ParseLimitOffset(c *gin.Context, limitKey, offsetKey string, defaultLimit, defaultOffset int) LimitOffset {
 	limit := QueryInt(c, limitKey, defaultLimit)
 	offset := QueryInt(c, offsetKey, defaultOffset)

@@ -20,6 +20,17 @@ func (s *CounterService) BatchIsFaved(ctx context.Context, userID uint64, entity
 }
 
 func (s *CounterService) batchGetBit(ctx context.Context, userID uint64, entityType string, entityIDs []string, metric string) (map[string]bool, error) {
+	if s.engagementDB != nil {
+		states, err := s.durableStates(ctx, userID, entityType, entityIDs, []string{metric})
+		if err != nil {
+			return nil, err
+		}
+		result := make(map[string]bool, len(entityIDs))
+		for _, id := range entityIDs {
+			result[id] = states[id][metric]
+		}
+		return result, nil
+	}
 	if len(entityIDs) == 0 {
 		return nil, nil
 	}

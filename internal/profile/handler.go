@@ -30,7 +30,7 @@ func (h *ProfileHandler) RegisterRoutes(r *gin.RouterGroup) {
 	}
 }
 
-// GetProfile 处理 GET /profiles/:id，根据路径中的用户 ID 返回完整资料。
+// GetProfile 查询用户的公开资料。
 func (h *ProfileHandler) GetProfile(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil {
@@ -47,7 +47,7 @@ func (h *ProfileHandler) GetProfile(c *gin.Context) {
 	response.Success(c, user)
 }
 
-// UpdateProfile 处理 PATCH /profiles/:id，更新用户资料的部分字段。
+// UpdateProfile 更新当前登录用户的个人资料。
 func (h *ProfileHandler) UpdateProfile(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {

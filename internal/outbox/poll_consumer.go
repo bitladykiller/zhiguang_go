@@ -3,10 +3,11 @@ package outbox
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
-	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/pkg/contextutil"
 )
@@ -27,7 +28,7 @@ import (
 //     若删除失败，下次轮询会再次读取并处理同一行（至少一次语义，需要业务幂等）。
 //   - 每次轮询都是独立事务，不跨行持有锁。
 type PollConsumer struct {
-	db        *sqlx.DB
+	db        *gorm.DB
 	topic     string
 	handler   RowHandler
 	logger    *zap.Logger
@@ -35,8 +36,8 @@ type PollConsumer struct {
 	batchSize int
 }
 
-// NewPollConsumer 创建 outbox 轮询消费者实例。
-func NewPollConsumer(db *sqlx.DB, topic string, handler RowHandler, logger *zap.Logger, pollDelay time.Duration, batchSize int) *PollConsumer {
+// NewPollConsumer 创建按事件类型轮询 MySQL outbox 的消费者。
+func NewPollConsumer(db *gorm.DB, topic string, handler RowHandler, logger *zap.Logger, pollDelay time.Duration, batchSize int) *PollConsumer {
 	if db == nil || handler == nil {
 		return nil
 	}
@@ -86,6 +87,7 @@ func (c *PollConsumer) Start(ctx context.Context) {
 			}
 
 			r := Row{
+				ID:            strconv.FormatUint(row.ID, 10),
 				AggregateType: row.AggregateType,
 				AggregateID:   row.AggregateID,
 				Type:          row.Type,
@@ -105,23 +107,22 @@ func (c *PollConsumer) Start(ctx context.Context) {
 }
 
 type outboxRow struct {
-	ID            uint64 `db:"id"`
-	AggregateType string `db:"aggregate_type"`
-	AggregateID   string `db:"aggregate_id"`
-	Type          string `db:"type"`
-	Payload       string `db:"payload"`
+	ID            uint64 `gorm:"column:id"`
+	AggregateType string `gorm:"column:aggregate_type"`
+	AggregateID   string `gorm:"column:aggregate_id"`
+	Type          string `gorm:"column:type"`
+	Payload       string `gorm:"column:payload"`
 }
 
 func (c *PollConsumer) poll(ctx context.Context, afterID uint64) ([]outboxRow, error) {
 	var rows []outboxRow
-	err := c.db.SelectContext(ctx, &rows,
-		`SELECT id, aggregate_type, aggregate_id, type, payload
+	err := c.db.WithContext(ctx).Raw(`SELECT id, aggregate_type, aggregate_id, type, payload
 		 FROM outbox
 		 WHERE type = ? AND id > ?
 		 ORDER BY id
 		 LIMIT ?`,
 		c.topic, afterID, c.batchSize,
-	)
+	).Scan(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("poll outbox: %w", err)
 	}
@@ -129,7 +130,7 @@ func (c *PollConsumer) poll(ctx context.Context, afterID uint64) ([]outboxRow, e
 }
 
 func (c *PollConsumer) delete(ctx context.Context, id uint64) error {
-	_, err := c.db.ExecContext(ctx, `DELETE FROM outbox WHERE id = ?`, id)
+	err := c.db.WithContext(ctx).Exec(`DELETE FROM outbox WHERE id = ?`, id).Error
 	if err != nil {
 		return fmt.Errorf("delete outbox row %d: %w", id, err)
 	}

@@ -278,6 +278,14 @@
 
 /* ---- 移动端底栏 ---- */
 
+.messageLink {
+  display: inline-grid;
+  align-items: center;
+  justify-items: center;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+}
+
 .mobileNav {
   display: none;
 }

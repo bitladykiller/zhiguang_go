@@ -11,7 +11,6 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/segmentio/kafka-go"
-	"go.uber.org/zap"
 )
 
 func TestTogglePublishFailureMarksDirty(t *testing.T) {
@@ -51,36 +50,6 @@ func TestTogglePublishFailureMarksDirty(t *testing.T) {
 	}
 	if record.EntityType != entityType || record.EntityID != entityID || record.Metric != "like" || record.Delta != 1 {
 		t.Fatalf("unexpected publish failure record: %+v", record)
-	}
-}
-
-func TestAtomicInteractionCountsRebuildsExistingBitmap(t *testing.T) {
-	srv := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: srv.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	ctx := context.Background()
-	svc := NewCounterService(rdb, nil, nil, nil, "", nil, zap.NewNop(), nil)
-
-	if _, err := svc.Like(ctx, 1, "knowpost", "4"); err != nil {
-		t.Fatal(err)
-	}
-	svc.UseAtomicInteractions()
-	metrics := []string{"like", "fav"}
-	counts, err := svc.GetCounts(ctx, "knowpost", "4", metrics)
-	if err != nil || counts["like"] != 1 || counts["fav"] != 0 {
-		t.Fatalf("rebuilt counts = %v, err = %v", counts, err)
-	}
-	for _, user := range []uint64{2, 2, 3} {
-		if _, err := svc.Like(ctx, user, "knowpost", "4"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := svc.Unlike(ctx, 1, "knowpost", "4"); err != nil {
-		t.Fatal(err)
-	}
-	batch, err := svc.GetCountsBatch(ctx, "knowpost", []string{"4"}, metrics)
-	if err != nil || batch["4"]["like"] != 2 {
-		t.Fatalf("batch counts = %v, err = %v", batch, err)
 	}
 }
 

@@ -21,15 +21,13 @@ import (
 //	knowpost:ver:{id}                    String  详情缓存版本号（写操作 INCR）
 //	knowpost:detail:{id}:v{L}:ver{N}     String  详情页 JSON / "NULL" 空值哨兵
 //	feed:public:version                  String  公共 Feed 全局版本号
-//	feed:mine:version:{userID}           String  「我的已发布」版本号
 //	feed:public:page:{ver}:{size}        String  公共首页 JSON
 //	lock:{cacheKey}                      String  回源分布式锁
 const (
 	detailVersionKeyPrefix = "knowpost:ver:"
 	detailPageKeyFmt       = "knowpost:detail:%d:v%d:ver%d"
 
-	publicFeedVersionKey  = "feed:public:version"
-	mineFeedVersionKeyFmt = "feed:mine:version:%d"
+	publicFeedVersionKey = "feed:public:version"
 
 	lockKeyPrefix = "lock:"
 )
@@ -44,18 +42,8 @@ func detailPageKey(id uint64, version int64) string {
 	return fmt.Sprintf(detailPageKeyFmt, id, detailLayoutVer, version)
 }
 
-// mineFeedVersionKey 返回某用户「我的已发布」版本号的 Redis 键。
-func mineFeedVersionKey(userID uint64) string {
-	return fmt.Sprintf(mineFeedVersionKeyFmt, userID)
-}
-
 func publicFeedPageKey(version int64, size int) string {
 	return fmt.Sprintf("feed:public:page:%d:%d", version, size)
-}
-
-// mineFeedPageKey 返回「我的已发布」整页缓存键（Redis）。
-func mineFeedPageKey(userID uint64, size, page int, version int64) string {
-	return fmt.Sprintf("feed:mine:%d:%d:%d:%d", userID, size, page, version)
 }
 
 // lockKeyFor 返回某缓存键对应的回源锁键。

@@ -8,7 +8,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// OnFollow 在用户关注某作者后，把该作者近期的帖子回填进关注者的收件箱。
+// OnFollow 为新粉丝回填作者的近期知文。已知的大 V 由读路径拉取。
 func (s *Service) OnFollow(ctx context.Context, followerID, authorID uint64) error {
 	if s == nil || s.redisClient == nil || s.cfg.FollowBackfillLimit <= 0 {
 		return nil
@@ -55,7 +55,7 @@ func (s *Service) OnFollow(ctx context.Context, followerID, authorID uint64) err
 	return nil
 }
 
-// OnUnfollow 在用户取关某作者后，清理该作者遗留在其收件箱中的帖子。
+// OnUnfollow 清理取消关注的作者在该粉丝收件箱中的知文。
 func (s *Service) OnUnfollow(ctx context.Context, followerID, authorID uint64) error {
 	if s == nil || s.redisClient == nil {
 		return nil

@@ -2,14 +2,15 @@ package relation
 
 import (
 	"context"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+
 	"github.com/alicebob/miniredis/v2"
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 type stubIDGen struct {
@@ -40,7 +41,7 @@ func newTestService(rdb *redis.Client) *RelationService {
 	}
 }
 
-func newTestServiceWithDB(rdb *redis.Client, db *sqlx.DB) *RelationService {
+func newTestServiceWithDB(rdb *redis.Client, db *gorm.DB) *RelationService {
 	return &RelationService{
 		db:     db,
 		redis:  rdb,

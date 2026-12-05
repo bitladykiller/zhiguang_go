@@ -27,10 +27,78 @@ type mockRecorder struct {
 	cause   error
 }
 
-func (r *mockRecorder) Create(_ context.Context, topic, key string, payload []byte, cause error) error {
+type recorderFunc func(context.Context, string, kafka.Message, error) error
+
+func (f recorderFunc) Record(ctx context.Context, group string, msg kafka.Message, err error) error {
+	return f(ctx, group, msg, err)
+}
+
+type testMessageReader struct {
+	fetch  func(context.Context) (kafka.Message, error)
+	commit func(context.Context, ...kafka.Message) error
+}
+
+func (r testMessageReader) FetchMessage(ctx context.Context) (kafka.Message, error) {
+	return r.fetch(ctx)
+}
+
+func (r testMessageReader) CommitMessages(ctx context.Context, msgs ...kafka.Message) error {
+	return r.commit(ctx, msgs...)
+}
+
+func (r testMessageReader) Close() error { return nil }
+
+func TestStart_RetriesDeadLetterAndCommitBeforeFetchingAgain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	msg := kafka.Message{Topic: CanalOutboxTopic, Partition: 2, Offset: 7, Value: []byte("{invalid")}
+	var recorded, committed, fetched int
+	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c.group = "search"
+	c.retryDelay = time.Millisecond
+	c.reader = testMessageReader{
+		fetch: func(context.Context) (kafka.Message, error) {
+			fetched++
+			if fetched == 1 {
+				return msg, nil
+			}
+			if recorded != 2 || committed != 2 {
+				t.Fatalf("fetched next message after %d record and %d commit attempts", recorded, committed)
+			}
+			cancel()
+			return kafka.Message{}, context.Canceled
+		},
+		commit: func(_ context.Context, msgs ...kafka.Message) error {
+			committed++
+			if recorded != 2 || len(msgs) != 1 || msgs[0].Offset != msg.Offset {
+				t.Fatal("commit must follow a successful dead-letter write")
+			}
+			if committed == 1 {
+				return errors.New("broker offline")
+			}
+			return nil
+		},
+	}
+	c.SetFailedMessageRecorder(recorderFunc(func(_ context.Context, group string, failed kafka.Message, cause error) error {
+		recorded++
+		if group != "search" || failed.Partition != 2 || failed.Offset != 7 || cause == nil {
+			t.Fatal("missing source identity or processing error")
+		}
+		if recorded == 1 {
+			return errors.New("database offline")
+		}
+		return nil
+	}))
+	c.Start(ctx)
+	if fetched != 2 || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("consumer did not finish the message: fetched=%d, err=%v", fetched, ctx.Err())
+	}
+}
+
+func (r *mockRecorder) Record(_ context.Context, group string, msg kafka.Message, cause error) error {
 	r.created = true
-	r.topic = topic
-	r.key = key
+	r.topic = msg.Topic
+	r.key = string(msg.Key)
 	r.cause = cause
 	return nil
 }
@@ -56,6 +124,9 @@ func TestNewConsumer_Defaults(t *testing.T) {
 	}
 	if c.retryDelay != time.Second {
 		t.Errorf("retryDelay = %v, want 1s", c.retryDelay)
+	}
+	if c.logger == nil {
+		t.Fatal("expected a no-op logger when logger is nil")
 	}
 }
 
@@ -120,7 +191,7 @@ func TestExtractRows_WrongEventType(t *testing.T) {
 }
 
 func TestExtractRows_INSERT(t *testing.T) {
-	payload := `{"table":"outbox","type":"INSERT","data":[{"aggregate_type":"knowpost","aggregate_id":"42","type":"KnowPostPublished","payload":"{}"}]}`
+	payload := `{"table":"outbox","type":"INSERT","data":[{"id":"10001","aggregate_type":"knowpost","aggregate_id":"42","type":"KnowPostPublished","payload":"{}"}]}`
 	rows, err := extractRows([]byte(payload))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -130,6 +201,9 @@ func TestExtractRows_INSERT(t *testing.T) {
 	}
 	if rows[0].AggregateType != "knowpost" || rows[0].AggregateID != "42" {
 		t.Errorf("unexpected row fields: %+v", rows[0])
+	}
+	if rows[0].ID != "10001" {
+		t.Errorf("row ID = %q, want %q", rows[0].ID, "10001")
 	}
 }
 
@@ -224,14 +298,18 @@ func TestHandleMessage_InvalidEnvelope(t *testing.T) {
 
 func TestRecordFailedMessage_NilRecorder(t *testing.T) {
 	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
-	c.recordFailedMessage(context.Background(), kafka.Message{Value: []byte("data")}, errors.New("cause"))
+	if err := c.recordFailedMessage(context.Background(), kafka.Message{Value: []byte("data")}, errors.New("cause")); err == nil {
+		t.Fatal("missing dead letter recorder must fail")
+	}
 }
 
 func TestRecordFailedMessage_WithRecorder(t *testing.T) {
 	rec := &mockRecorder{}
 	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
 	c.SetFailedMessageRecorder(rec)
-	c.recordFailedMessage(context.Background(), kafka.Message{Value: []byte("data")}, errors.New("cause"))
+	if err := c.recordFailedMessage(context.Background(), kafka.Message{Topic: CanalOutboxTopic, Value: []byte("data")}, errors.New("cause")); err != nil {
+		t.Fatal(err)
+	}
 	if !rec.created {
 		t.Error("expected recorder to be called")
 	}
@@ -279,42 +357,6 @@ func TestHandleMessageWithRetry_InvalidPayload(t *testing.T) {
 func TestLogWarn_NilLogger(t *testing.T) {
 	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
 	c.logWarn("test", errors.New("err"))
-}
-
-type commitSpy struct {
-	messageReader
-	commits int
-}
-
-func (r *commitSpy) CommitMessages(context.Context, ...kafka.Message) error {
-	r.commits++
-	return nil
-}
-
-type recorderFunc func(context.Context, string, string, []byte, error) error
-
-func (f recorderFunc) Create(ctx context.Context, topic, key string, data []byte, err error) error {
-	return f(ctx, topic, key, data, err)
-}
-
-func TestDeadLetterIsPersistedBeforeCommit(t *testing.T) {
-	reader := &commitSpy{}
-	c := &Consumer{reader: reader, maxRetries: 1, retryDelay: time.Millisecond, groupID: "search"}
-	saves := 0
-	c.SetFailedMessageRecorder(recorderFunc(func(_ context.Context, topic, key string, _ []byte, _ error) error {
-		saves++
-		if reader.commits != 0 || key != "search:1:7" || topic != "events" {
-			t.Fatalf("unexpected write order or identity: commits=%d topic=%q key=%q", reader.commits, topic, key)
-		}
-		if saves == 1 {
-			return errors.New("database unavailable")
-		}
-		return nil
-	}))
-	msg := kafka.Message{Topic: "events", Partition: 1, Offset: 7, Value: []byte("not JSON")}
-	if !c.finishMessage(context.Background(), msg) || saves != 2 || reader.commits != 1 {
-		t.Fatalf("saves = %d, commits = %d", saves, reader.commits)
-	}
 }
 
 func TestLogWarn_WithLogger(t *testing.T) {

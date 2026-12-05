@@ -30,7 +30,8 @@ const (
 	ctxTokenType contextKey = "token_type"
 )
 
-// AuthMiddleware 返回一个校验 JWT Bearer Token 的 Gin 中间件。
+// AuthMiddleware 校验 Bearer 令牌并写入用户 ID 和令牌类型。
+// 令牌缺失或校验失败时返回 401。
 func AuthMiddleware(validator TokenValidator) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := extractBearerToken(c)
@@ -51,7 +52,7 @@ func AuthMiddleware(validator TokenValidator) gin.HandlerFunc {
 	}
 }
 
-// OptionalAuthMiddleware 与 AuthMiddleware 类似，但在缺少 token 时不会中断请求。
+// OptionalAuthMiddleware 注入有效令牌的用户信息，缺失或无效时按匿名请求处理。
 func OptionalAuthMiddleware(validator TokenValidator) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token := extractBearerToken(c)
@@ -72,7 +73,7 @@ func OptionalAuthMiddleware(validator TokenValidator) gin.HandlerFunc {
 	}
 }
 
-// GetUserID 从 Gin 上下文中提取已认证用户的 ID。
+// GetUserID 从 Gin 上下文读取用户 ID，兼容整数和 JSON 数值。
 func GetUserID(c *gin.Context) (uint64, bool) {
 	val, exists := c.Get(string(ctxUserID))
 	if !exists {
@@ -93,7 +94,7 @@ func GetUserID(c *gin.Context) (uint64, bool) {
 	return 0, false
 }
 
-// extractBearerToken 从 Authorization 请求头中提取 Token。
+// extractBearerToken 提取 Bearer 令牌，请求头缺失或格式不合法时返回空字符串。
 func extractBearerToken(c *gin.Context) string {
 	header := c.GetHeader("Authorization")
 	if header == "" {

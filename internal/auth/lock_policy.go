@@ -14,41 +14,9 @@ const (
 	defaultAuthLockRetryInterval = 100 * time.Millisecond
 )
 
-// verificationFlowLockKey 返回验证码全链路使用的分布式锁键。
-func verificationFlowLockKey(scene VerificationScene, identifier string) string {
-	return fmt.Sprintf("lock:auth:verification:send:%s:%s", scene, identifier)
-}
-
-// refreshSessionLockKey 返回用户 refresh token 会话操作使用的分布式锁键。
+// refreshSessionLockKey 按用户串行化令牌刷新。
 func refreshSessionLockKey(userID uint64) string {
 	return fmt.Sprintf("lock:auth:refresh:user:%d", userID)
-}
-
-func verificationSendLockOptions(cfg *config.VerificationConfig) redislock.Options {
-	if cfg == nil {
-		return redislock.Options{
-			TTL:              defaultAuthLockTTL,
-			WatchdogInterval: defaultAuthLockWatchdog,
-		}
-	}
-	return redislock.Options{
-		TTL:              durationOrDefault(cfg.Lock.TTLMs, defaultAuthLockTTL),
-		WatchdogInterval: durationOrDefault(cfg.Lock.WatchdogMs, defaultAuthLockWatchdog),
-	}
-}
-
-func verificationSendRetryInterval(cfg *config.VerificationConfig) time.Duration {
-	if cfg == nil {
-		return defaultAuthLockRetryInterval
-	}
-	return durationOrDefault(cfg.Lock.RetryIntervalMs, defaultAuthLockRetryInterval)
-}
-
-func verificationOperationTimeout(cfg *config.VerificationConfig) time.Duration {
-	if cfg == nil || cfg.OperationTimeoutMs <= 0 {
-		return 0 // 不设置超时，由调用方 ctx 控制
-	}
-	return time.Duration(cfg.OperationTimeoutMs) * time.Millisecond
 }
 
 func refreshSessionLockOptions(cfg *config.AuthConfig) redislock.Options {

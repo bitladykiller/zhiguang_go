@@ -1,0 +1,40 @@
+x-backup: &backup
+  image: zhiguang-mysql-backup:local
+  build:
+    context: .
+    dockerfile: docker/mysql/backup.Dockerfile
+  profiles: [backup]
+  init: true
+  restart: unless-stopped
+  networks: [backend]
+  environment: &backup-env
+    BACKUP_SOURCE: ${BACKUP_SOURCE:-mysql:3306}
+    BACKUP_SOURCE_USER: ${BACKUP_SOURCE_USER:-root}
+    BACKUP_SOURCE_PASSWORD: ${BACKUP_SOURCE_PASSWORD:-${MYSQL_ROOT_PASSWORD}}
+    BACKUP_REPLICAS: ${BACKUP_REPLICAS:-mysql-replica-2:3306,mysql-replica-1:3306}
+    BACKUP_REPLICA_USER: ${BACKUP_REPLICA_USER:-root}
+    BACKUP_REPLICA_PASSWORD: ${BACKUP_REPLICA_PASSWORD:-${MYSQL_ROOT_PASSWORD}}
+    BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+    BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+    BACKUP_S3_ACCESS_KEY: ${BACKUP_S3_ACCESS_KEY:-}
+    BACKUP_S3_SECRET_KEY: ${BACKUP_S3_SECRET_KEY:-}
+    BACKUP_PREFIX: ${BACKUP_PREFIX:-zhiguang/mysql}
+    BACKUP_ARCHIVE_INTERVAL: ${BACKUP_ARCHIVE_INTERVAL:-20s}
+
+services:
+  mysql-backup:
+    <<: *backup
+    command: [schedule]
+    deploy:
+      replicas: 2
+  mysql-binlog-archive:
+    <<: *backup
+    command: [archive]
+    deploy:
+      replicas: 2
+    healthcheck:
+      test: [CMD, mysql-backup, status]
+      interval: 15s
+      timeout: 12s
+      retries: 2
+      start_period: 45s

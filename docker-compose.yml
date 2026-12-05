@@ -4,6 +4,25 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+x-app-endpoints: &app-endpoints
+  ZG_MYSQL_HOST: ${ZG_MYSQL_HOST:-mysql}
+  ZG_MYSQL_PORT: ${ZG_MYSQL_PORT:-3306}
+  ZG_MYSQL_USER: ${ZG_MYSQL_USER:-root}
+  ZG_MYSQL_PASSWORD: ${ZG_MYSQL_PASSWORD:-${MYSQL_ROOT_PASSWORD}}
+  ZG_MYSQL_MAX_OPEN_CONNS: ${ZG_MYSQL_MAX_OPEN_CONNS:-50}
+  ZG_MYSQL_MAX_IDLE_CONNS: ${ZG_MYSQL_MAX_IDLE_CONNS:-10}
+  ZG_KAFKA_BROKERS: '${ZG_KAFKA_BROKERS:-["kafka:9092","kafka2:9092","kafka3:9092"]}'
+  ZG_ES_URIS: '${ZG_ES_URIS:-["http://elasticsearch:9200"]}'
+  ZG_CANAL_HOST: ${ZG_CANAL_HOST:-canal}
+  ZG_CANAL_PORT: ${ZG_CANAL_PORT:-11111}
+  ZG_REDIS_HOST: ${ZG_REDIS_HOST:-redis}
+  ZG_REDIS_PORT: ${ZG_REDIS_PORT:-6379}
+  ZG_REDIS_PASSWORD: ${ZG_REDIS_PASSWORD:-}
+  ZG_REDIS_SENTINEL_MASTER: ${ZG_REDIS_SENTINEL_MASTER:-}
+  ZG_REDIS_SENTINEL_ADDRS: '${ZG_REDIS_SENTINEL_ADDRS:-[]}'
+  ZG_REDIS_SENTINEL_USERNAME: ${ZG_REDIS_SENTINEL_USERNAME:-}
+  ZG_REDIS_SENTINEL_PASSWORD: ${ZG_REDIS_SENTINEL_PASSWORD:-}
+
 x-kafka-common: &kafka-common
   image: confluentinc/cp-kafka:7.5.3
   restart: unless-stopped
@@ -34,9 +53,6 @@ services:
       - no-new-privileges:true
     ports:
       - "80:80"
-    depends_on:
-      app:
-        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health >/dev/null || exit 1"]
       interval: 15s
@@ -48,7 +64,8 @@ services:
       - backend
     logging: *default-logging
 
-  app:
+  app: &app-service
+    image: zhiguang_go-app:latest
     build: .
     container_name: zhiguang-server
     restart: unless-stopped
@@ -56,6 +73,16 @@ services:
     security_opt:
       - no-new-privileges:true
     command: ["-config", "config/config-docker.yaml"]
+    env_file:
+      - .env.local
+    environment: &app-env
+      <<: *app-endpoints
+      ZG_SNOWFLAKE_WORKER_ID: "1"
+      S3_ENDPOINT: ${S3_ENDPOINT:-http://localhost:9000}
+      S3_INTERNAL_ENDPOINT: ${S3_INTERNAL_ENDPOINT:-http://minio:9000}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-${MINIO_ROOT_USER:-zhiguang-local}}
+      S3_ACCESS_KEY_SECRET: ${S3_ACCESS_KEY_SECRET:-${MINIO_ROOT_PASSWORD:-zhiguang-local-only}}
+      S3_BUCKET: ${S3_BUCKET:-zhiguang-media}
     expose:
       - "8080"
     secrets:
@@ -66,12 +93,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      canal:
-        condition: service_healthy
-      kafka-init:
-        condition: service_completed_successfully
       elasticsearch:
         condition: service_started
+      kafka-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health/ready >/dev/null || exit 1"]
       interval: 15s
@@ -82,16 +109,82 @@ services:
       - backend
     logging: *default-logging
 
+  app-secondary:
+    <<: *app-service
+    container_name: zhiguang-server-secondary
+    profiles: ["ha"]
+    environment:
+      <<: *app-env
+      ZG_SNOWFLAKE_WORKER_ID: "2"
+    networks:
+      backend:
+        aliases: [app]
+
+  canal-bridge:
+    image: zhiguang_go-app:latest
+    build: .
+    restart: unless-stopped
+    init: true
+    entrypoint: ["./canal-bridge"]
+    command: ["-config", "config/config-docker.yaml"]
+    environment: *app-endpoints
+    depends_on:
+      canal:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - backend
+    logging: *default-logging
+
+  minio:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    command: ["server", "/data"]
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-zhiguang-local}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-zhiguang-local-only}
+      MINIO_API_CORS_ALLOW_ORIGIN: ${MINIO_CORS_ORIGINS:-http://localhost,http://127.0.0.1,http://localhost:5173,http://127.0.0.1:5173}
+      MINIO_API_STALE_UPLOADS_EXPIRY: ${MINIO_API_STALE_UPLOADS_EXPIRY:-48h}
+    ports:
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - minio_data:/data
+    networks: [backend]
+    logging: *default-logging
+
+  minio-init:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    depends_on: [minio]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        for attempt in $$(seq 1 30); do
+          if mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+             mc mb --ignore-existing "local/$$S3_BUCKET"; then
+            mc anonymous set none "local/$$S3_BUCKET"
+            exit 0
+          fi
+          sleep 1
+        done
+        exit 1
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-zhiguang-local}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-zhiguang-local-only}
+      S3_BUCKET: ${S3_BUCKET:-zhiguang-media}
+    networks: [backend]
+    logging: *default-logging
+
   mysql:
     image: mysql:8.0.30
     container_name: zhiguang-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-zhiguang_root_admin}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env.local}
       MYSQL_ROOT_HOST: "%"
       MYSQL_DATABASE: zhiguang
       MYSQL_USER: zhiguang
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-zhiguang_app_user}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env.local}
     command:
       - --default-authentication-plugin=mysql_native_password
       - --character-set-server=utf8mb4
@@ -100,10 +193,11 @@ services:
       - --log-bin=mysql-bin
       - --binlog-format=ROW
       - --binlog-row-image=FULL
+      - --binlog-expire-logs-seconds=604800
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_ROOT_PASSWORD:-zhiguang_root_admin}"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-p${MYSQL_ROOT_PASSWORD}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -117,9 +211,27 @@ services:
     container_name: zhiguang-redis
     restart: unless-stopped
     environment:
-      REDIS_ARGS: "--appendonly yes --appendfsync always"
+      REDIS_ARGS: "--appendonly yes"
     volumes:
-      - redis_data:/data
+      # 数据卷按 Redis 主版本隔离：历史 redis_data 中可能留有更高 RDB 格式，
+      # 不能被当前 Redis Stack 7.2 读取。保留旧卷，避免为了本地启动删除数据。
+      - redis_stack_7_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+    logging: *default-logging
+
+  counter-redis:
+    profiles: ["counter-storage"]
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - counter_redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -186,13 +298,14 @@ services:
       - kafka3
     entrypoint:
       - /bin/bash
-      - -lc
+      - -elc
       - |
         cub kafka-ready -b kafka:9092 1 60
         cub kafka-ready -b kafka2:9092 1 60
         cub kafka-ready -b kafka3:9092 1 60
         kafka-topics --bootstrap-server kafka:9092,kafka2:9092,kafka3:9092 --create --if-not-exists --topic counter-events --replication-factor 3 --partitions 3 --config min.insync.replicas=2
-        kafka-topics --bootstrap-server kafka:9092,kafka2:9092,kafka3:9092 --create --if-not-exists --topic canal-outbox --replication-factor 3 --partitions 3 --config min.insync.replicas=2
+        kafka-topics --bootstrap-server kafka:9092,kafka2:9092,kafka3:9092 --create --if-not-exists --topic engagement-commands-v1 --replication-factor 3 --partitions 6 --config min.insync.replicas=2 --config retention.ms=604800000
+        kafka-topics --bootstrap-server kafka:9092,kafka2:9092,kafka3:9092 --create --if-not-exists --topic canal-outbox --replication-factor 3 --partitions 3 --config min.insync.replicas=2 --config retention.ms=604800000
     networks:
       - backend
     logging: *default-logging
@@ -211,7 +324,9 @@ services:
       mysql:
         condition: service_healthy
     volumes:
-      - canal_conf:/home/admin/canal-server/conf/example
+      # Canal 的 H2 元数据会保存已消费 binlog 文件；版本化隔离旧位置，
+      # 防止历史卷指向已被 MySQL 清理的 binlog 后导致 CDC 永久无法追平。
+      - canal_1_1_7_conf:/home/admin/canal-server/conf/example
       - canal_logs:/home/admin/canal-server/logs
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 11111"]
@@ -238,14 +353,16 @@ services:
     logging: *default-logging
 
 volumes:
+  minio_data:
   mysql_data:
-  redis_data:
+  redis_stack_7_data:
+  counter_redis_data:
   zookeeper_data:
   zookeeper_log:
   kafka1_data:
   kafka2_data:
   kafka3_data:
-  canal_conf:
+  canal_1_1_7_conf:
   canal_logs:
   es_data:
 

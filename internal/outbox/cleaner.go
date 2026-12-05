@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/pkg/contextutil"
 )
@@ -25,7 +25,7 @@ import (
 //
 // 分批删除（LIMIT batch 循环）避免一条大事务长时间持锁。
 type Cleaner struct {
-	db        *sqlx.DB
+	db        *gorm.DB
 	logger    *zap.Logger
 	retention time.Duration
 	interval  time.Duration
@@ -40,7 +40,7 @@ type CleanerConfig struct {
 }
 
 // NewCleaner 创建 outbox 清理任务；db 为 nil 时返回 nil（bootstrap 跳过注册）。
-func NewCleaner(db *sqlx.DB, cfg CleanerConfig, logger *zap.Logger) *Cleaner {
+func NewCleaner(db *gorm.DB, cfg CleanerConfig, logger *zap.Logger) *Cleaner {
 	if db == nil {
 		return nil
 	}
@@ -87,15 +87,14 @@ func (c *Cleaner) cleanOnce(ctx context.Context) {
 	cutoff := time.Now().Add(-c.retention)
 	var total int64
 	for {
-		res, err := c.db.ExecContext(ctx,
-			`DELETE FROM outbox WHERE created_at < ? LIMIT ?`, cutoff, c.batch)
-		if err != nil {
+		res := c.db.WithContext(ctx).Exec(`DELETE FROM outbox WHERE created_at < ? LIMIT ?`, cutoff, c.batch)
+		if res.Error != nil {
 			if ctx.Err() == nil {
-				c.logger.Warn("outbox cleaner delete failed", zap.Error(err))
+				c.logger.Warn("outbox cleaner delete failed", zap.Error(res.Error))
 			}
 			return
 		}
-		n, _ := res.RowsAffected()
+		n := res.RowsAffected
 		total += n
 		if n < int64(c.batch) {
 			break

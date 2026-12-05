@@ -2,47 +2,49 @@ package search
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 
-	"github.com/segmentio/kafka-go"
-	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/outbox"
 )
 
-type OutboxConsumer struct {
-	inner *outbox.Consumer
-}
-
-func NewOutboxConsumer(reader *kafka.Reader, projector *KnowPostProjector, logger *zap.Logger) *OutboxConsumer {
-	if reader == nil || projector == nil {
-		return nil
-	}
-	handler := &SearchRowHandler{Projector: projector}
-	inner := outbox.NewConsumer(reader, handler, logger)
-	return &OutboxConsumer{inner: inner}
-}
-
-// SetFailedMessageRecorder 注入死信记录（透传给内部的 outbox.Consumer）。
-func (c *OutboxConsumer) SetFailedMessageRecorder(r outbox.FailedMessageRecorder) {
-	if c != nil && c.inner != nil {
-		c.inner.SetFailedMessageRecorder(r)
-	}
-}
-
-func (c *OutboxConsumer) Start(ctx context.Context) {
-	if c == nil || c.inner == nil {
-		return
-	}
-	c.inner.Start(ctx)
-}
-
 type SearchRowHandler struct {
-	Projector *KnowPostProjector
+	Wake func()
 }
 
-func (h *SearchRowHandler) HandleRow(ctx context.Context, row outbox.Row) error {
-	if len(row.Payload) == 0 {
-		return nil
+func (h *SearchRowHandler) HandleRow(_ context.Context, row outbox.Row) error {
+	postID, err := searchPostID(row)
+	if err == nil && postID != 0 {
+		h.Wake()
 	}
-	return h.Projector.ProjectPayload(ctx, row.Payload)
+	return err
+}
+
+func ReplayRowHandler(db *gorm.DB) outbox.RowHandler {
+	return outbox.RowHandlerFunc(func(ctx context.Context, row outbox.Row) error {
+		postID, err := searchPostID(row)
+		if err != nil || postID == 0 {
+			return err
+		}
+		return outbox.EnqueueKnowPostSearch(ctx, db, postID)
+	})
+}
+
+func searchPostID(row outbox.Row) (uint64, error) {
+	if len(row.Payload) == 0 {
+		return 0, nil
+	}
+	var payload struct {
+		Entity string `json:"entity"`
+		ID     uint64 `json:"id"`
+	}
+	if err := json.Unmarshal(row.Payload, &payload); err != nil {
+		return 0, fmt.Errorf("decode search outbox payload: %w", err)
+	}
+	if payload.Entity != "knowpost" {
+		return 0, nil
+	}
+	return payload.ID, nil
 }

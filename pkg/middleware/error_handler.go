@@ -8,7 +8,7 @@ import (
 	"github.com/zhiguang/app/pkg/errcode"
 )
 
-// ErrorLogMiddleware 记录 handler 中通过 c.Error(err) 报告的错误。
+// ErrorLogMiddleware 在请求结束时记录 Gin 上下文收集的错误。
 func ErrorLogMiddleware(logger *zap.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Next()
@@ -29,14 +29,14 @@ func ErrorLogMiddleware(logger *zap.Logger) gin.HandlerFunc {
 	}
 }
 
-// RecordError 将原始 error 存入 Gin 上下文，供 ErrorLogMiddleware 记录。
+// RecordError 收集原始错误，供日志中间件记录。
 func RecordError(c *gin.Context, err error) {
 	if err != nil {
 		_ = c.Error(err)
 	}
 }
 
-// ToAppErr 将任意 error 转换为 *errcode.AppError。
+// ToAppErr 保留业务错误，并将其他错误映射为内部错误。
 func ToAppErr(err error) *errcode.AppError {
 	if err == nil {
 		return errcode.ErrInternal.WithMsg("nil error")

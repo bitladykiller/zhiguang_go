@@ -104,7 +104,8 @@ func (c timelineCursor) after(e TimelineEntry) bool {
 // tieSlack 是并列时间戳的取数冗余：同一秒内的条目可能横跨页边界。
 const tieSlack = 16
 
-// HomeTimeline 返回读者的首页信息流（关注流），游标分页。
+// HomeTimeline 按游标归并收件箱和所关注大 V 的发件箱。
+// 拉取发件箱失败时仅返回收件箱结果。
 func (r *TimelineReader) HomeTimeline(ctx context.Context, userID uint64, cursor string, limit int) ([]TimelineEntry, string, bool, error) {
 	if r == nil || r.redisClient == nil {
 		return nil, "", false, nil
@@ -218,7 +219,8 @@ const followingScanPageSize = 500
 // 用作防御性护栏而非功能限制；触顶会打 Warn。
 const followingScanMaxPages = 40
 
-// followedCelebrities 返回读者关注对象中的大 V，最多 MaxPullAuthors 个。
+// followedCelebrities 分页查找关注的大 V，直到达到结果上限或扫描页数上限。
+// 关注列表游标允许从 Redis 续读到 MySQL，覆盖缓存预热范围之外的关注。
 func (r *TimelineReader) followedCelebrities(ctx context.Context, userID uint64) ([]uint64, error) {
 	if r.celebrities == nil || r.followingLister == nil {
 		return nil, nil

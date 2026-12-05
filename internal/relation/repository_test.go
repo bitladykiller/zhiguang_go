@@ -6,23 +6,25 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhiguang/app/pkg/testutil"
+
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/jmoiron/sqlx"
+	"gorm.io/gorm"
 )
 
-func newMockDB(t *testing.T) (*sqlx.DB, sqlmock.Sqlmock) {
+func newMockDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock) {
 	t.Helper()
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
-	sqlxDB := sqlx.NewDb(db, "mysql")
-	return sqlxDB, mock
+	t.Cleanup(func() { _ = db.Close() })
+	ormDB := testutil.GormDB(t, db)
+	return ormDB, mock
 }
 
 func TestUpsertFollowing(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -42,7 +44,6 @@ func TestUpsertFollowing(t *testing.T) {
 
 func TestUpsertFollowing_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -61,7 +62,6 @@ func TestUpsertFollowing_DBError(t *testing.T) {
 
 func TestUpsertFollower(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -81,7 +81,6 @@ func TestUpsertFollower(t *testing.T) {
 
 func TestUpsertFollower_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -100,7 +99,6 @@ func TestUpsertFollower_DBError(t *testing.T) {
 
 func TestCancelFollowing_Success(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -123,7 +121,6 @@ func TestCancelFollowing_Success(t *testing.T) {
 
 func TestCancelFollowing_NoRows(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -146,7 +143,6 @@ func TestCancelFollowing_NoRows(t *testing.T) {
 
 func TestCancelFollowing_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -165,7 +161,6 @@ func TestCancelFollowing_DBError(t *testing.T) {
 
 func TestCancelFollower_Success(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -188,7 +183,6 @@ func TestCancelFollower_Success(t *testing.T) {
 
 func TestCancelFollower_NoRows(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -211,7 +205,6 @@ func TestCancelFollower_NoRows(t *testing.T) {
 
 func TestCancelFollower_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -230,7 +223,6 @@ func TestCancelFollower_DBError(t *testing.T) {
 
 func TestExistsFollowing_Found(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -254,7 +246,6 @@ func TestExistsFollowing_Found(t *testing.T) {
 
 func TestExistsFollowing_NotFound(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -278,7 +269,6 @@ func TestExistsFollowing_NotFound(t *testing.T) {
 
 func TestExistsFollowing_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -297,7 +287,6 @@ func TestExistsFollowing_DBError(t *testing.T) {
 
 func TestListFollowingRows_Success(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -328,7 +317,6 @@ func TestListFollowingRows_Success(t *testing.T) {
 
 func TestListFollowingRows_Empty(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -352,7 +340,6 @@ func TestListFollowingRows_Empty(t *testing.T) {
 
 func TestListFollowingRows_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -371,7 +358,6 @@ func TestListFollowingRows_DBError(t *testing.T) {
 
 func TestListFollowerRows_Success(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -402,7 +388,6 @@ func TestListFollowerRows_Success(t *testing.T) {
 
 func TestListFollowerRows_Empty(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -426,7 +411,6 @@ func TestListFollowerRows_Empty(t *testing.T) {
 
 func TestListFollowerRows_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -445,7 +429,6 @@ func TestListFollowerRows_DBError(t *testing.T) {
 
 func TestListFollowerRowsFromFollowing_Success(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -476,7 +459,6 @@ func TestListFollowerRowsFromFollowing_Success(t *testing.T) {
 
 func TestListFollowerRowsFromFollowing_Empty(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -500,7 +482,6 @@ func TestListFollowerRowsFromFollowing_Empty(t *testing.T) {
 
 func TestListFollowerRowsFromFollowing_DBError(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 
@@ -519,7 +500,6 @@ func TestListFollowerRowsFromFollowing_DBError(t *testing.T) {
 
 func TestNewRelationRepository(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 	if repo == nil {
@@ -533,7 +513,6 @@ func TestNewRelationRepository(t *testing.T) {
 
 func TestWithDB(t *testing.T) {
 	db, mock := newMockDB(t)
-	defer db.Close()
 
 	repo := NewRelationRepository(db)
 	newRepo := repo.WithDB(db)

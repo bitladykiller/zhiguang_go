@@ -1,10 +1,13 @@
 import clsx from "clsx";
 import { ArrowLeft, Bookmark, Calendar, Clock, Eye, Heart } from "lucide-react";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
-import Ornament from "@/components/decor/Ornament";
-import SealMark from "@/components/decor/SealMark";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import Button from "@/components/ui/Button";
+import { PostImage } from "@/components/PostImage";
+import { PostImagePicker, type PostImageSelection } from "@/components/PostImagePicker";
+import Ornament from "@/components/decor/Ornament";
+import { EngagementButton } from "@/features/engagement/EngagementButton";
+import SealMark from "@/components/decor/SealMark";
 import EmptyState from "@/components/ui/EmptyState";
 import Tag from "@/components/ui/Tag";
 import AppLayout from "@/layouts/AppLayout";
@@ -12,17 +15,28 @@ import { contentService } from "@/services/contentService";
 import type { Article } from "@/types/domain";
 import styles from "@/pages/PageStyles.module.css";
 import detail from "@/pages/PostDetailPage.module.css";
+import PostVideo from "@/features/video/PostVideo";
+import Discussion from "@/features/discussion/Discussion";
+import { useAuth } from "@/features/auth/AuthProvider";
 
 const PostDetailPage = () => {
   const { id } = useParams<{ id: string }>();
+  const { user } = useAuth();
+  const viewer = user?.id;
   const [article, setArticle] = useState<Article | null>(null);
   const [loading, setLoading] = useState(true);
-  const [liked, setLiked] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const [images, setImages] = useState<PostImageSelection[]>();
+  const [savingImages, setSavingImages] = useState(false);
+  const [imageError, setImageError] = useState("");
+  const editing = article?.canEditImages && params.get("edit-images") === "1";
 
   useEffect(() => {
     let cancelled = false;
     if (!id) return;
+    setLoading(true);
+    setImages(undefined);
+    setImageError("");
     void contentService.detail(id).then((item) => {
       if (!cancelled) {
         setArticle(item);
@@ -32,7 +46,24 @@ const PostDetailPage = () => {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, viewer]);
+
+  const saveImages = async (post: Article) => {
+    if (!images || savingImages) return;
+    setSavingImages(true);
+    setImageError("");
+    try {
+      const urls = await contentService.uploadImages(post.id, images);
+      await contentService.saveImages(post.id, urls);
+      setArticle({ ...post, images: urls, cover: urls[0] ?? "/covers/design-lab.png" });
+      setImages(undefined);
+      setParams({}, { replace: true });
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : "图片保存失败，请重试。");
+    } finally {
+      setSavingImages(false);
+    }
+  };
 
   return (
     <AppLayout>
@@ -49,7 +80,7 @@ const PostDetailPage = () => {
             </Link>
 
             <section className={clsx(detail.heroMedia, "bloom", "d1")}>
-              <img src={article.cover} alt="" />
+              <PostImage src={article.cover} authenticated={article.privateImages} />
               <SealMark size="md" className={detail.heroSeal} />
               <div className={detail.heroText}>
                 <div className={detail.heroTags}>
@@ -78,16 +109,44 @@ const PostDetailPage = () => {
               </div>
             </section>
 
+            {article.canEditImages && (
+              editing ? (
+                <section className={detail.imageEditor} aria-label="编辑知文图片">
+                  <PostImagePicker images={images ?? article.images ?? []} onChange={setImages} disabled={savingImages} />
+                  {imageError && <p className={styles.error} role="alert">{imageError}</p>}
+                  <div className={styles.headerActions}>
+                    <Button type="button" onClick={() => void saveImages(article)} disabled={!images || savingImages}>
+                      {savingImages ? "保存中" : "保存图片"}
+                    </Button>
+                    <Button type="button" variant="secondary" disabled={savingImages} onClick={() => {
+                      setImages(undefined);
+                      setImageError("");
+                      setParams({}, { replace: true });
+                    }}>取消</Button>
+                  </div>
+                </section>
+              ) : <div><Button type="button" variant="secondary" onClick={() => setParams({ "edit-images": "1" })}>编辑图片</Button></div>
+            )}
+
             <div className={detail.bodyGrid}>
               <article className={clsx(detail.article, "rise", "d3")}>
                 {article.summary ? <blockquote className={detail.lead}>{article.summary}</blockquote> : null}
                 <Ornament label="正 文" />
                 <p className={detail.prose}>{article.content}</p>
+                <PostVideo key={article.id} post={article.id} />
+                {(article.images?.length ?? 0) > 1 && <div className={detail.gallery}>
+                  {article.images?.slice(1).map((src, index) => (
+                    <PostImage key={index} src={src} authenticated={article.privateImages} alt={`正文配图 ${index + 1}`} loading="lazy" />
+                  ))}
+                </div>}
+                {article.legacyContentURL && <a href={article.legacyContentURL} target="_blank" rel="noreferrer">打开原正文</a>}
                 <div className={detail.signature}>
                   <em>—— {article.author.name} · 谨识</em>
                   <SealMark size="sm" />
                 </div>
                 <Ornament />
+                <Discussion key={article.id + ":" + (viewer ?? "") + ":" + (params.get("comment") ?? "")} post={article.id}
+                  focus={params.get("comment") ?? undefined} />
               </article>
 
               <aside className={clsx(detail.rail, "rise", "d4")}>
@@ -132,20 +191,10 @@ const PostDetailPage = () => {
                 </div>
 
                 <div className={detail.railActions}>
-                  <Button
-                    variant={saved ? "primary" : "secondary"}
-                    icon={<Bookmark size={17} />}
-                    onClick={() => setSaved((prev) => !prev)}
-                  >
-                    {saved ? "已收藏" : "收藏"} · {(article.favorites + (saved ? 1 : 0)).toLocaleString()}
-                  </Button>
-                  <Button
-                    variant={liked ? "danger" : "ghost"}
-                    icon={<Heart size={17} />}
-                    onClick={() => setLiked((prev) => !prev)}
-                  >
-                    {liked ? "已点亮" : "点亮此文"} · {(article.likes + (liked ? 1 : 0)).toLocaleString()}
-                  </Button>
+                  <EngagementButton key={`${article.id}:fav`} entityID={article.id} metric="fav"
+                    initial={article.faved === true} count={article.favorites} icon={<Bookmark size={17} />} />
+                  <EngagementButton key={`${article.id}:like`} entityID={article.id} metric="like"
+                    initial={article.liked === true} count={article.likes} icon={<Heart size={17} />} />
                 </div>
               </aside>
             </div>

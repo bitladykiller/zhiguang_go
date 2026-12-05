@@ -12,7 +12,7 @@ import (
 	"github.com/zhiguang/app/internal/outbox"
 )
 
-// parseEntries 把 Canal row events 转成写入 Kafka 的 JSON 消息。
+// parseEntries 将 outbox 的行变更转成供 Kafka 投递的 Canal 消息。
 func parseEntries(entries []*pbe.Entry) ([][]byte, error) {
 	payloads := make([][]byte, 0, len(entries))
 	for _, entry := range entries {
@@ -51,7 +51,7 @@ func parseEntries(entries []*pbe.Entry) ([][]byte, error) {
 	return payloads, nil
 }
 
-// assignColumn 将 Canal 协议中的 Column 值映射到业务 CanalRow 的对应字段。
+// assignColumn 按不区分大小写的列名填充 outbox 行，忽略未知字段。
 func assignColumn(row *outbox.CanalRow, col *pbe.Column) {
 	switch strings.ToLower(col.GetName()) {
 	case "id":

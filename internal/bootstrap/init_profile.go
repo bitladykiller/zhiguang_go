@@ -1,13 +1,13 @@
 package bootstrap
 
 import (
-	"github.com/jmoiron/sqlx"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/profile"
 )
 
-// initProfile 创建资料模块的完整服务栈。
-func initProfile(db *sqlx.DB) *profile.ProfileHandler {
+// initProfile 装配用户资料处理器。
+func initProfile(db *gorm.DB) *profile.ProfileHandler {
 	profileRepo := profile.NewProfileRepository(db)
 	profileSvc := profile.NewProfileService(profileRepo)
 	return profile.NewProfileHandler(profileSvc)

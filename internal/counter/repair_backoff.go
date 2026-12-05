@@ -24,7 +24,7 @@ func (s *CounterService) backoffExpKey(entityType, entityID string) string {
 	return fmt.Sprintf("backoff:sds-rebuild:exp:%s:%s", entityType, entityID)
 }
 
-// inBackoff 检查当前实体是否处于退避期。
+// inBackoff 判断重建是否仍在退避期，Redis 查询失败时允许继续尝试。
 func (s *CounterService) inBackoff(ctx context.Context, entityType, entityID string) bool {
 	until, err := s.redis.Get(ctx, s.backoffKey(entityType, entityID)).Int64()
 	if err != nil {
@@ -33,7 +33,7 @@ func (s *CounterService) inBackoff(ctx context.Context, entityType, entityID str
 	return time.Now().UnixMilli() < until
 }
 
-// escalateBackoff 提升指定实体的退避等级（指数退避）。
+// escalateBackoff 延长实体的重建退避时间，并清除原限流状态。
 func (s *CounterService) escalateBackoff(ctx context.Context, entityType, entityID string) {
 	expKey := s.backoffExpKey(entityType, entityID)
 	attemptCount, err := s.redis.Get(ctx, expKey).Int()
@@ -60,7 +60,7 @@ func (s *CounterService) escalateBackoff(ctx context.Context, entityType, entity
 	}
 }
 
-// resetBackoff 重置指定实体的退避状态。
+// resetBackoff 在重建成功后清除退避和限流状态。
 func (s *CounterService) resetBackoff(ctx context.Context, entityType, entityID string) {
 	pipe := s.redis.Pipeline()
 	pipe.Del(ctx, s.backoffKey(entityType, entityID))

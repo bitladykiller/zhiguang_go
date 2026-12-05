@@ -47,7 +47,7 @@ type CanalRow struct {
 	Payload       string `json:"payload,omitempty"`
 }
 
-// ExtractRows 从 Canal 包装消息中提取 outbox 行数组。
+// ExtractRows 从 Canal 消息提取 outbox 的 INSERT 或 UPDATE 行，其他表和操作返回空结果。
 func ExtractRows(message []byte) ([]CanalRow, error) {
 	var envelope CanalEnvelope
 	if err := json.Unmarshal(message, &envelope); err != nil {

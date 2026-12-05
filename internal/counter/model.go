@@ -89,7 +89,7 @@ func BitmapKey(metric, entityType, entityID string, chunk uint64) string {
 	return fmt.Sprintf("bm:%s:%s:%s:%d", metric, entityType, entityID, chunk)
 }
 
-// SdsKey 生成实体在 Redis 中的 SDS 正式快照键。
+// SdsKey 生成实体计数快照的 Redis 键。
 func SdsKey(entityType, entityID string) string {
 	return fmt.Sprintf("cnt:%s:%s", entityType, entityID)
 }

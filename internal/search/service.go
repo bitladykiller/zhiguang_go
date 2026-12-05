@@ -13,8 +13,7 @@
 //
 // 数据同步流程：
 //
-//	写操作（事务内） → outbox 表 → Canal 捕获 binlog → Kafka canal-outbox 主题
-//	→ search.OutboxConsumer → search.KnowPostProjector → Elasticsearch
+// 知文事务登记索引任务，Kafka 消息唤醒任务处理，定时扫描补偿漏投。
 package search
 
 import (
@@ -27,13 +26,11 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/elastic/go-elasticsearch/v8/esapi"
 	"go.uber.org/zap"
 
-	"github.com/zhiguang/app/pkg/contextutil"
 	"github.com/zhiguang/app/pkg/jsonutil"
 )
 
@@ -105,7 +102,6 @@ type SearchCounterClient interface {
 const indexMapping = `{
   "settings": {
     "number_of_shards": 1,
-    "number_of_replicas": 1,
     "analysis": {
       "analyzer": {
         "zh_analyzer": {
@@ -155,8 +151,10 @@ type SearchService struct {
 	logger    *zap.Logger
 }
 
-// NewSearchService 使用给定 URI 地址列表创建 ES 客户端，并调用 EnsureIndex 确保索引存在。
-func NewSearchService(ctx context.Context, cfg ESConfig, counter SearchCounterClient, logger *zap.Logger) (*SearchService, error) {
+func (s *SearchService) liveAlias() string { return s.indexName + "-live" }
+
+// NewSearchService creates the client. The worker prepares the index.
+func NewSearchService(cfg ESConfig, counter SearchCounterClient, logger *zap.Logger) (*SearchService, error) {
 	client, err := elasticsearch.NewClient(elasticsearch.Config{
 		Addresses:     cfg.URIs,
 		MaxRetries:    cfg.MaxRetries,
@@ -166,42 +164,33 @@ func NewSearchService(ctx context.Context, cfg ESConfig, counter SearchCounterCl
 		return nil, fmt.Errorf("create es client: %w", err)
 	}
 
-	svc := &SearchService{client: client, indexName: cfg.IndexName, counter: counter, logger: logger}
-
-	// 启动时确保索引已存在，失败重试 3 次
-	var ensureErr error
-	for attempt := 1; attempt <= defaultEnsureRetries; attempt++ {
-		ensureErr = svc.EnsureIndex()
-		if ensureErr == nil {
-			break
-		}
-		if attempt < defaultEnsureRetries {
-			logger.Warn("ensure index failed, retrying", zap.Int("attempt", attempt), zap.Error(ensureErr))
-			contextutil.Sleep(ctx, time.Duration(attempt)*time.Second)
-		}
-	}
-	if ensureErr != nil {
-		return nil, fmt.Errorf("ensure index after retries: %w", ensureErr)
-	}
-
-	return svc, nil
+	return &SearchService{client: client, indexName: cfg.IndexName, counter: counter, logger: logger}, nil
 }
 
-// EnsureIndex 检查索引是否存在，不存在时按预定义的 indexMapping 创建索引。
-func (s *SearchService) EnsureIndex() error {
-	res, err := s.client.Indices.Exists([]string{s.indexName})
+// EnsureIndex 确保搜索别名可用，必要时创建物理索引或补齐旧映射。
+func (s *SearchService) EnsureIndex(ctx context.Context) error {
+	if _, exists, err := s.aliasTarget(ctx); err != nil || exists {
+		return err
+	}
+	res, err := s.client.Indices.Exists([]string{s.indexName}, s.client.Indices.Exists.WithContext(ctx))
 	if err != nil {
 		return err
 	}
 	defer s.closeESBody(res)
 
 	if res.StatusCode == http.StatusOK {
-		return s.ensureCompatibleMappings()
+		if err := s.ensureCompatibleMappings(ctx); err != nil {
+			return err
+		}
+		return s.updateAlias(ctx, "", s.indexName)
+	}
+	if res.StatusCode != http.StatusNotFound {
+		return s.readESError(res, "check index")
 	}
 
 	createRes, err := s.client.Indices.Create(s.indexName, s.client.Indices.Create.WithBody(
 		bytes.NewReader([]byte(indexMapping)),
-	))
+	), s.client.Indices.Create.WithContext(ctx))
 	if err != nil {
 		return err
 	}
@@ -211,11 +200,11 @@ func (s *SearchService) EnsureIndex() error {
 		return s.readESError(createRes, "create index")
 	}
 
-	return nil
+	return s.updateAlias(ctx, "", s.indexName)
 }
 
-// ensureCompatibleMappings 为旧版本索引补齐新查询路径依赖的字段映射。
-func (s *SearchService) ensureCompatibleMappings() error {
+// ensureCompatibleMappings 补齐旧索引缺失的查询字段。
+func (s *SearchService) ensureCompatibleMappings(ctx context.Context) error {
 	const mappingUpdate = `{
 	  "properties": {
 	    "tag_id": { "type": "long" },
@@ -232,6 +221,7 @@ func (s *SearchService) ensureCompatibleMappings() error {
 	res, err := s.client.Indices.PutMapping(
 		[]string{s.indexName},
 		bytes.NewReader([]byte(mappingUpdate)),
+		s.client.Indices.PutMapping.WithContext(ctx),
 	)
 	if err != nil {
 		return err
@@ -246,9 +236,8 @@ func (s *SearchService) ensureCompatibleMappings() error {
 }
 
 const (
-	defaultSearchSize    = 20
-	defaultSuggestSize   = 10
-	defaultEnsureRetries = 3
+	defaultSearchSize  = 20
+	defaultSuggestSize = 10
 )
 
 // Search 执行全文检索，使用 function_score 融合 BM25 和相关指标权重，并通过 search_after 游标分页。
@@ -285,8 +274,8 @@ func (s *SearchService) Search(ctx context.Context, keyword string, size int, ta
 // buildSearchQuery 构造 ES 搜索请求体 JSON。
 func (s *SearchService) buildSearchQuery(keyword string, tags []string, afterValues []interface{}, size int) ([]byte, error) {
 	body := &esSearchBody{
-		Size:  size,
-		Track: &esTrackTotalHits{TrackTotalHits: true},
+		Size:        size,
+		SearchAfter: afterValues,
 	}
 
 	bq := &esBoolClauses{}
@@ -295,7 +284,7 @@ func (s *SearchService) buildSearchQuery(keyword string, tags []string, afterVal
 		bq.Must = append(bq.Must, &esMultiMatchQuery{
 			MultiMatch: map[string]interface{}{
 				"query":  keyword,
-				"fields": []string{"title^3", "body"},
+				"fields": []string{"title^3", "description", "body"},
 			},
 		})
 	}
@@ -398,7 +387,7 @@ func (s *SearchService) executeSearch(ctx context.Context, query []byte) ([]sear
 
 	res, err := s.client.Search(
 		s.client.Search.WithContext(ctx),
-		s.client.Search.WithIndex(s.indexName),
+		s.client.Search.WithIndex(s.liveAlias()),
 		s.client.Search.WithBody(buf),
 	)
 	if err != nil {
@@ -503,7 +492,7 @@ func (s *SearchService) buildCursor(hits []searchHit, size int) (*string, bool) 
 	return nextAfter, hasMore
 }
 
-// Suggest 根据用户输入的前缀返回自动补全建议列表。
+// Suggest 按 Elasticsearch 补全结果的顺序去重，size 非正时使用默认值。
 func (s *SearchService) Suggest(ctx context.Context, prefix string, size int) ([]string, error) {
 	if size <= 0 {
 		size = defaultSuggestSize
@@ -528,7 +517,7 @@ func (s *SearchService) Suggest(ctx context.Context, prefix string, size int) ([
 
 	res, err := s.client.Search(
 		s.client.Search.WithContext(ctx),
-		s.client.Search.WithIndex(s.indexName),
+		s.client.Search.WithIndex(s.liveAlias()),
 		s.client.Search.WithBody(&buf),
 	)
 	if err != nil {
@@ -574,7 +563,7 @@ func (s *SearchService) Suggest(ctx context.Context, prefix string, size int) ([
 	return suggestions, nil
 }
 
-// parseCSV 将逗号分隔的标签字符串解析为标签切片。
+// parseCSV 拆分标签并忽略空项。
 func parseCSV(csv string) []string {
 	if strings.TrimSpace(csv) == "" {
 		return nil
@@ -590,7 +579,7 @@ func parseCSV(csv string) []string {
 	return result
 }
 
-// parseAfter 解析 base64 编码的 search_after 游标，将其还原为排序值切片。
+// parseAfter 解码搜索游标，保留排序所需的分数和整数精度。
 func parseAfter(after string) []interface{} {
 	if strings.TrimSpace(after) == "" {
 		return nil
@@ -617,8 +606,7 @@ func parseAfter(after string) []interface{} {
 	return values
 }
 
-// encodeAfter 将 ES 返回的排序值编码为 base64 游标字符串。
-// 该字符串由客户端在翻页时原样传回，由 parseAfter 还原。
+// encodeAfter 将 Elasticsearch 排序值编码为客户端可原样回传的游标。
 func encodeAfter(sortValues []interface{}) string {
 	parts := make([]string, 0, len(sortValues))
 	for _, value := range sortValues {
@@ -636,7 +624,7 @@ func encodeAfter(sortValues []interface{}) string {
 	return base64.RawURLEncoding.EncodeToString([]byte(strings.Join(parts, ",")))
 }
 
-// buildSnippet 从 ES 高亮结果中提取摘要片段。
+// buildSnippet 拼接标题和正文各自的首个高亮片段。
 func buildSnippet(highlight map[string][]string) string {
 	if len(highlight) == 0 {
 		return ""
@@ -651,29 +639,38 @@ func buildSnippet(highlight map[string][]string) string {
 	return strings.Join(parts, " ")
 }
 
-// boolPtr 返回 bool 值的指针。
+// boolPtr 保留可选布尔值中已设置的 false。
 func boolPtr(value bool) *bool {
 	return &value
 }
 
-// IndexDocument 将搜索文档索引到 Elasticsearch 中（创建或全量替换）。
+// IndexDocument 用知文 ID 作为文档 ID 写入物理索引，已有文档会被全量替换。
 func (s *SearchService) IndexDocument(ctx context.Context, doc *SearchIndexDoc) error {
+	return s.indexDocument(ctx, doc, 0)
+}
+
+func (s *SearchService) indexDocument(ctx context.Context, doc *SearchIndexDoc, version int64) error {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(doc); err != nil {
 		return fmt.Errorf("index document: encode: %w", err)
 	}
 
-	res, err := s.client.Index(
-		s.indexName,
-		&buf,
+	options := []func(*esapi.IndexRequest){
 		s.client.Index.WithContext(ctx),
 		s.client.Index.WithDocumentID(doc.ID),
-	)
+	}
+	if version > 0 {
+		options = append(options, s.client.Index.WithVersion(int(version)), s.client.Index.WithVersionType("external"))
+	}
+	res, err := s.client.Index(s.indexName, &buf, options...)
 	if err != nil {
 		return fmt.Errorf("index document: es request: %w", err)
 	}
 	defer s.closeESBody(res)
 
+	if version > 0 && res.StatusCode == http.StatusConflict {
+		return nil
+	}
 	if res.IsError() {
 		return s.readESError(res, "index document")
 	}
@@ -681,7 +678,7 @@ func (s *SearchService) IndexDocument(ctx context.Context, doc *SearchIndexDoc) 
 	return nil
 }
 
-// DeleteDocument 从搜索索引中删除一篇文档。
+// DeleteDocument 按 ID 删除物理索引中的文档，文档不存在时也成功。
 func (s *SearchService) DeleteDocument(ctx context.Context, id string) error {
 	res, err := s.client.Delete(
 		s.indexName,
@@ -705,12 +702,12 @@ func (s *SearchService) DeleteDocument(ctx context.Context, id string) error {
 
 // ES 查询结构体，替代嵌套 map[string]interface{}
 type esSearchBody struct {
-	Query   *esBoolQuery      `json:"query,omitempty"`
-	Size    int               `json:"size,omitempty"`
-	From    int               `json:"from,omitempty"`
-	Sort    []esSortField     `json:"sort,omitempty"`
-	Suggest *esSuggest        `json:"suggest,omitempty"`
-	Track   *esTrackTotalHits `json:"track_total_hits,omitempty"`
+	Query       *esBoolQuery  `json:"query,omitempty"`
+	Size        int           `json:"size,omitempty"`
+	From        int           `json:"from,omitempty"`
+	Sort        []esSortField `json:"sort,omitempty"`
+	Suggest     *esSuggest    `json:"suggest,omitempty"`
+	SearchAfter []interface{} `json:"search_after,omitempty"`
 }
 
 type esBoolQuery struct {
@@ -746,10 +743,6 @@ type esSuggestConfig struct {
 type esCompletionField struct {
 	Field string `json:"field"`
 	Size  int    `json:"size"`
-}
-
-type esTrackTotalHits struct {
-	TrackTotalHits interface{} `json:"track_total_hits"`
 }
 
 type esTermQuery struct {

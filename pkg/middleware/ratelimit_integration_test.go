@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -40,6 +41,34 @@ func TestRateLimiter_Disabled(t *testing.T) {
 	}
 }
 
+func TestRateLimiter_RetryAfter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	redisServer := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	r := gin.New()
+	r.Use(middleware.NewRateLimiter(rdb, config.RateLimitConfig{
+		Enabled: true, PerIP: 1, WindowMs: 60000, BanDurationMs: 600000,
+	}, zap.NewNop()).Middleware())
+	r.GET("/test", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	request := func() *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/test", nil))
+		return w
+	}
+	if w := request(); w.Code != http.StatusOK {
+		t.Fatalf("first request status = %d", w.Code)
+	}
+	if w := request(); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "600" {
+		t.Fatalf("first rejection status = %d, Retry-After = %q", w.Code, w.Header().Get("Retry-After"))
+	}
+	redisServer.FastForward(1500 * time.Millisecond)
+	if w := request(); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "599" {
+		t.Fatalf("during ban status = %d, Retry-After = %q", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
 func TestRateLimiter_NilRedisClient_PassesAll(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := config.RateLimitConfig{
@@ -61,6 +90,25 @@ func TestRateLimiter_NilRedisClient_PassesAll(t *testing.T) {
 		r.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
 			t.Fatalf("iteration %d: expected 200 when redis is nil, got %d", i, w.Code)
+		}
+	}
+}
+
+func TestRateLimiter_RedisUnavailableUsesProcessBudget(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	_ = rdb.Close()
+	rl := middleware.NewRateLimiter(rdb, config.RateLimitConfig{
+		Enabled: true, PerIP: 10, WindowMs: 1000, FallbackPerSecond: 1,
+	}, zap.NewNop())
+	r := gin.New()
+	r.Use(rl.Middleware())
+	r.GET("/test", func(c *gin.Context) { c.Status(http.StatusOK) })
+	for _, expected := range []int{http.StatusOK, http.StatusTooManyRequests} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/test", nil))
+		if w.Code != expected {
+			t.Fatalf("status %d, want %d", w.Code, expected)
 		}
 	}
 }

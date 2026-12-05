@@ -18,8 +18,8 @@ import (
 	"github.com/zhiguang/app/pkg/jsonutil"
 )
 
-// maxPublicFeedPage 是公共 Feed 可翻页数上界（防无界 OFFSET 慢查询）。
-const maxPublicFeedPage = 1000
+// maxLegacyFeedPage bounds the cost of page-number requests.
+const maxLegacyFeedPage = 1000
 
 // KnowPostFeedService 读取公共、个人和关注信息流。
 //
@@ -33,12 +33,13 @@ type feedEngagement interface {
 }
 
 type KnowPostFeedService struct {
-	repo    Repo
-	redis   *redis.Client
-	hotKey  *cache.HotKeyDetector
-	counter feedEngagement
-	logger  *zap.Logger
-	cfg     *config.KnowPostFeedCacheConfig
+	timeline homeTimeline
+	repo     Repo
+	redis    *redis.Client
+	counter  feedEngagement
+	logger   *zap.Logger
+	cfg      *config.KnowPostFeedCacheConfig
+	miss     *cache.MissPolicy
 }
 
 // FeedCacheInvalidator 暴露知文写操作所需的 feed 缓存失效能力。
@@ -51,8 +52,6 @@ type feedCacheParams struct {
 	safeSize        int
 	publicTTLBase   int
 	publicTTLJitter int
-	mineL2Base      int
-	mineL2Jitter    int
 }
 
 // feedCacheTTLValues 返回 Feed 缓存相关 TTL / 分页参数。
@@ -72,8 +71,6 @@ func (s *KnowPostFeedService) feedCacheTTLValues() feedCacheParams {
 		safeSize:        fc.SafeSize,
 		publicTTLBase:   fc.PublicPageTTLBase,
 		publicTTLJitter: fc.PublicPageJitter,
-		mineL2Base:      fc.L2MineTTLBase,
-		mineL2Jitter:    fc.L2MineJitter,
 	}
 }
 
@@ -89,7 +86,6 @@ func jitterN(n int) int {
 func NewKnowPostFeedService(
 	repo Repo,
 	redisClient *redis.Client,
-	hotKey *cache.HotKeyDetector,
 	counter feedEngagement,
 	logger *zap.Logger,
 	cfg *config.KnowPostFeedCacheConfig,
@@ -97,10 +93,10 @@ func NewKnowPostFeedService(
 	return &KnowPostFeedService{
 		repo:    repo,
 		redis:   redisClient,
-		hotKey:  hotKey,
 		counter: counter,
 		logger:  logger,
 		cfg:     cfg,
+		miss:    cache.NewMissPolicy(8),
 	}
 }
 
@@ -108,120 +104,132 @@ func NewKnowPostFeedService(
 // 获取公共 Feed
 // ============================================================================
 
-// GetPublicFeed 缓存首页公共视图，深页直接查询 MySQL。
-func (s *KnowPostFeedService) GetPublicFeed(ctx context.Context, page, size int, currentUserID *uint64) (*FeedPageResponse, error) {
-	p := s.feedCacheTTLValues()
-	page, size = clamp(page, 1, maxPublicFeedPage), clamp(size, 1, p.safeSize)
-	load := func(ctx context.Context) (*FeedPageResponse, bool, error) {
-		rows, err := s.repo.ListFeedPublic(ctx, size+1, (page-1)*size)
-		if err != nil {
-			return nil, false, fmt.Errorf("get public feed: list: %w", err)
-		}
-		more := len(rows) > size
-		if more {
-			rows = rows[:size]
-		}
-		return &FeedPageResponse{Items: s.mapRowsToItems(ctx, rows, nil, false), Page: page, Size: size, HasMore: more}, true, nil
+// GetPublicFeed returns public posts in publication order.
+func (s *KnowPostFeedService) GetPublicFeed(ctx context.Context, page, size int, currentUserID *uint64, cursor string) (*FeedPageResponse, error) {
+	params := s.feedCacheTTLValues()
+	page = clamp(page, 1, maxLegacyFeedPage)
+	size = clamp(size, 1, params.safeSize)
+	before, err := parseFeedCursor(cursor, false)
+	if err != nil {
+		return nil, err
 	}
+	if before.id != 0 {
+		page = before.page
+	}
+	key := ""
+	if page == 1 && s.redis != nil {
+		versions := cache.Versions{Redis: s.redis, Default: 1}
+		if version, err := versions.Lookup(ctx, publicFeedVersionKey); err == nil {
+			key = publicFeedPageKey(version, size)
+		}
+	}
+	return s.readFeedPage(ctx, page, size, before, currentUserID, false, key,
+		time.Duration(params.publicTTLBase+jitterN(params.publicTTLJitter))*time.Second, s.repo.ListFeedPublic)
+}
 
-	if page != 1 {
-		shared, _, err := load(ctx)
+// GetMyPublished returns the viewer's published posts with pinned posts first.
+func (s *KnowPostFeedService) GetMyPublished(ctx context.Context, userID uint64, page, size int, cursor string) (*FeedPageResponse, error) {
+	params := s.feedCacheTTLValues()
+	size = clamp(size, 1, params.safeSize)
+	page = clamp(page, 1, maxLegacyFeedPage)
+	before, err := parseFeedCursor(cursor, true)
+	if err != nil {
+		return nil, err
+	}
+	if before.id != 0 {
+		page = before.page
+	}
+	return s.readFeedPage(ctx, page, size, before, &userID, true, "", 0,
+		func(ctx context.Context, window feedWindow) ([]KnowPostFeedRow, error) {
+			return s.repo.ListMyPublished(ctx, userID, window)
+		})
+}
+
+func (s *KnowPostFeedService) readFeedPage(ctx context.Context, page, size int, before feedCursor, userID *uint64, mine bool, key string, ttl time.Duration, list func(context.Context, feedWindow) ([]KnowPostFeedRow, error)) (*FeedPageResponse, error) {
+	window := feedWindow{limit: size + 1, before: before}
+	if before.id == 0 {
+		window.offset = (page - 1) * size
+	}
+	load := func(ctx context.Context) (*FeedPageResponse, bool, error) {
+		rows, err := list(ctx, window)
+		if err != nil {
+			return nil, false, err
+		}
+		result := &FeedPageResponse{Page: page, Size: size, HasMore: len(rows) > size}
+		if result.HasMore {
+			rows = rows[:size]
+			result.NextCursor = nextFeedCursor(rows[size-1], page+1, mine)
+		}
+		result.Items = s.mapRowsToItems(ctx, rows, nil, mine)
+		return result, true, nil
+	}
+	if key == "" {
+		release, err := s.miss.Acquire(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return s.withUserState(ctx, shared, currentUserID), nil
+		shared, _, err := load(ctx)
+		release()
+		if err != nil {
+			return nil, err
+		}
+		return s.withUserState(ctx, shared, userID), nil
 	}
 
-	key := publicFeedPageKey(s.currentPublicFeedVersion(ctx), size)
 	cached := cache.ReadThrough[*FeedPageResponse]{
 		Redis: s.redis, Logger: s.logger,
 		Encode:  func(v *FeedPageResponse) ([]byte, error) { return json.Marshal(v) },
 		Decode:  parseJSON[*FeedPageResponse],
-		TTL:     func() time.Duration { return time.Duration(p.publicTTLBase+jitterN(p.publicTTLJitter)) * time.Second },
+		TTL:     func() time.Duration { return ttl },
 		LockKey: lockKeyFor(key), LockOptions: knowPostLockOptions(), LockRetry: knowPostLockRetryInterval,
+		Policy: s.miss,
 	}
-	shared, _, err := cached.Get(ctx, key, load)
+	shared, hit, err := cached.Get(ctx, key, load)
 	if err != nil {
 		return nil, err
 	}
-	return s.withUserState(ctx, shared, currentUserID), nil
+	if hit == cache.HitRedis && s.counter != nil && len(shared.Items) > 0 {
+		copyPage := *shared
+		copyPage.Items = append([]FeedItemResponse(nil), shared.Items...)
+		s.fillFeedCounts(ctx, copyPage.Items)
+		shared = &copyPage
+	}
+	return s.withUserState(ctx, shared, userID), nil
 }
 
-// withUserState 返回叠加了当前用户点赞/收藏状态的响应副本。
+func (s *KnowPostFeedService) fillFeedCounts(ctx context.Context, items []FeedItemResponse) {
+	ids := make([]string, len(items))
+	for i, item := range items {
+		ids[i] = item.ID
+	}
+	counts, err := s.counter.GetCountsBatch(ctx, "knowpost", ids, []string{"like", "fav"})
+	if err != nil {
+		s.logWarn("feed: refresh counts failed", err)
+		return
+	}
+	for i, item := range items {
+		if count, ok := counts[item.ID]; ok {
+			items[i].LikeCount = int64(count["like"])
+			items[i].FavoriteCount = int64(count["fav"])
+		}
+	}
+}
+
 func (s *KnowPostFeedService) withUserState(ctx context.Context, shared *FeedPageResponse, currentUserID *uint64) *FeedPageResponse {
-	items := s.enrichItems(ctx, shared.Items, currentUserID)
-	if len(items) == 0 {
-		items = []FeedItemResponse{}
+	result := *shared
+	result.Items = s.enrichItems(ctx, shared.Items, currentUserID)
+	if len(result.Items) == 0 {
+		result.Items = []FeedItemResponse{}
 	}
-	return &FeedPageResponse{
-		Items:   items,
-		Page:    shared.Page,
-		Size:    shared.Size,
-		HasMore: shared.HasMore,
-	}
+	return &result
 }
-
-// GetMyPublished 返回当前用户已发布的知文列表（自己的"我的 Feed"）。
-func (s *KnowPostFeedService) GetMyPublished(ctx context.Context, userID uint64, page, size int) (*FeedPageResponse, error) {
-	p := s.feedCacheTTLValues()
-	safeSize := clamp(size, 1, p.safeSize)
-	safePage := max(page, 1)
-	feedVersion := s.currentMineFeedVersion(ctx, userID)
-	key := mineFeedPageKey(userID, safeSize, safePage, feedVersion)
-
-	// 「我的已发布」是整页缓存（更新频率低、数据量有限，碎片化不划算），
-	// Redis →锁内回源的编排复用 cache.ReadThrough；本方法只提供键、TTL 与加载器。
-	//
-	// 与旧实现的两个行为差异（均为改进）：
-	//  1. 回源加了分布式锁 + double-check——此前该路径无击穿保护；
-	//  2. 返回前统一叠加当前用户的 liked/faved——此前三个列表接口只有部分叠加，
-	//     同一字段是否出现取决于走了哪条代码路径。
-	cached := &cache.ReadThrough[*FeedPageResponse]{
-		Redis:  s.redis,
-		Logger: s.logger,
-		Encode: func(v *FeedPageResponse) ([]byte, error) { return json.Marshal(v) },
-		Decode: parseJSON[*FeedPageResponse],
-		TTL: func() time.Duration {
-			return time.Duration(p.mineL2Base+jitterN(p.mineL2Jitter)) * time.Second
-		},
-		LockKey:     lockKeyFor(key),
-		LockOptions: knowPostLockOptions(),
-		LockRetry:   knowPostLockRetryInterval,
-	}
-
-	shared, _, err := cached.Get(ctx, key, func(ctx context.Context) (*FeedPageResponse, bool, error) {
-		offset := (safePage - 1) * safeSize
-		rows, dbErr := s.repo.ListMyPublished(ctx, userID, safeSize+1, offset)
-		if dbErr != nil {
-			return nil, false, fmt.Errorf("get my published: list: %w", dbErr)
-		}
-		hasMore := len(rows) > safeSize
-		if hasMore {
-			rows = rows[:safeSize]
-		}
-		items := s.mapRowsToItems(ctx, rows, &userID, true)
-		return &FeedPageResponse{Items: items, Page: safePage, Size: safeSize, HasMore: hasMore}, true, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if s.hotKey != nil {
-		s.hotKey.Record(key)
-	}
-	return s.withUserState(ctx, shared, &userID), nil
-}
-
-// ============================================================================
-// 碎片缓存组装
-// ============================================================================
 
 // InvalidateAfterPostMutation switches to fresh shared cache keys after commit.
-func (s *KnowPostFeedService) InvalidateAfterPostMutation(ctx context.Context, _, creatorID uint64) {
+func (s *KnowPostFeedService) InvalidateAfterPostMutation(ctx context.Context, _, _ uint64) {
 	if s.redis == nil {
 		return
 	}
-	err := invalidateFeedScript.Run(ctx, s.redis, []string{publicFeedVersionKey, mineFeedVersionKey(creatorID)}).Err()
+	err := invalidateFeedScript.Run(ctx, s.redis, []string{publicFeedVersionKey}).Err()
 	if err != nil {
 		s.logWarn("failed to invalidate feed caches", err)
 	}
@@ -338,21 +346,13 @@ func clamp(v, lo, hi int) int {
 }
 
 var invalidateFeedScript = redis.NewScript(`
-for _, key in ipairs(KEYS) do
-  local current = tonumber(redis.call('GET', key)) or 1
-  redis.call('SET', key, math.max(1, current) + 1)
-end
-return 1
+local current = tonumber(redis.call('GET', KEYS[1])) or 1
+return redis.call('SET', KEYS[1], math.max(1, current) + 1)
 `)
 
 // currentPublicFeedVersion 返回公共 Feed 的当前版本号。
 func (s *KnowPostFeedService) currentPublicFeedVersion(ctx context.Context) int64 {
 	return s.feedVersion(ctx, publicFeedVersionKey)
-}
-
-// currentMineFeedVersion 返回指定用户的"我的 Feed"当前版本号。
-func (s *KnowPostFeedService) currentMineFeedVersion(ctx context.Context, userID uint64) int64 {
-	return s.feedVersion(ctx, mineFeedVersionKey(userID))
 }
 
 // feedVersion 通用的 Feed 版本号读取函数。
@@ -366,11 +366,41 @@ func (s *KnowPostFeedService) feedVersion(ctx context.Context, key string) int64
 
 // homeFeedRepository reads the feed and checks membership in the same query.
 type homeFeedRepository interface {
-	ListHomeFeed(ctx context.Context, userID uint64, before time.Time, beforeID uint64, limit int) ([]homeFeedRow, error)
+	ListHomeFeed(ctx context.Context, userID uint64, before int64, beforeID uint64, limit int) ([]KnowPostFeedRow, error)
+}
+
+type homeTimeline interface {
+	HomeTimelinePage(ctx context.Context, userID uint64, cursor string, limit int) ([]uint64, string, bool, error)
+}
+
+type homeFeedCandidates interface {
+	ListHomeFeedCandidates(ctx context.Context, userID uint64, ids []uint64) ([]KnowPostFeedRow, error)
+}
+
+func (s *KnowPostFeedService) SetHomeTimeline(timeline homeTimeline) {
+	s.timeline = timeline
+}
+
+func (s *KnowPostFeedService) projectedHomePage(ctx context.Context, userID uint64, cursor string, limit int) []KnowPostFeedRow {
+	repo, ok := s.repo.(homeFeedCandidates)
+	if s.timeline == nil || !ok {
+		return nil
+	}
+	read, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	ids, _, _, err := s.timeline.HomeTimelinePage(read, userID, cursor, limit)
+	if err != nil || len(ids) < limit {
+		return nil
+	}
+	rows, err := repo.ListHomeFeedCandidates(read, userID, ids)
+	if err != nil || len(rows) < limit {
+		return nil
+	}
+	return rows
 }
 
 func (s *KnowPostFeedService) GetHomeFeed(ctx context.Context, userID uint64, cursor string, size int) (*HomeFeedResponse, error) {
-	var before time.Time
+	var before int64
 	var beforeID uint64
 	if cursor != "" {
 		body, prefix := strings.CutPrefix(cursor, "t:")
@@ -381,7 +411,7 @@ func (s *KnowPostFeedService) GetHomeFeed(ctx context.Context, userID uint64, cu
 		if !prefix || !split || stampErr != nil || idErr != nil || stamp <= 0 || beforeID == 0 {
 			return nil, errcode.ErrBadRequest.WithMsg("invalid feed cursor")
 		}
-		before = time.Unix(stamp, 0).UTC()
+		before = stamp
 	}
 
 	repo, ok := s.repo.(homeFeedRepository)
@@ -389,7 +419,15 @@ func (s *KnowPostFeedService) GetHomeFeed(ctx context.Context, userID uint64, cu
 		return nil, fmt.Errorf("home feed repository is unavailable")
 	}
 	size = clamp(size, 1, s.feedCacheTTLValues().safeSize)
-	rows, err := repo.ListHomeFeed(ctx, userID, before, beforeID, size+1)
+	release, err := s.miss.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows := s.projectedHomePage(ctx, userID, cursor, size+1)
+	if len(rows) == 0 {
+		rows, err = repo.ListHomeFeed(ctx, userID, before, beforeID, size+1)
+	}
+	release()
 	if err != nil {
 		return nil, fmt.Errorf("get home feed: %w", err)
 	}
@@ -398,15 +436,11 @@ func (s *KnowPostFeedService) GetHomeFeed(ctx context.Context, userID uint64, cu
 		rows = rows[:size]
 	}
 
-	items := make([]KnowPostFeedRow, len(rows))
-	for i, row := range rows {
-		items[i] = row.KnowPostFeedRow
-	}
-	shared := &FeedPageResponse{Items: s.mapRowsToItems(ctx, items, nil, false)}
+	shared := &FeedPageResponse{Items: s.mapRowsToItems(ctx, rows, nil, false)}
 	resp := &HomeFeedResponse{Items: s.withUserState(ctx, shared, &userID).Items, HasMore: more}
 	if more {
 		last := rows[len(rows)-1]
-		resp.NextCursor = fmt.Sprintf("t:%d:%d", last.PublishTime.Unix(), last.ID)
+		resp.NextCursor = fmt.Sprintf("t:%d:%d", *last.PublishedUnix, last.ID)
 	}
 	return resp, nil
 }

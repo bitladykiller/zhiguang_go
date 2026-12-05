@@ -3,6 +3,7 @@ package counter
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
@@ -26,13 +27,14 @@ func (s *CounterService) emptyCounts(metrics []string) map[string]int32 {
 
 // GetCounts 读取指定实体的 SDS 计数值（Hash 版本）。
 func (s *CounterService) GetCounts(ctx context.Context, entityType, entityID string, metrics []string) (map[string]int32, error) {
-	if s.atomicInteractions {
-		return s.readInteractionCounts(ctx, entityType, entityID, metrics)
-	}
 	sdsKey := SdsKey(entityType, entityID)
 
 	if len(metrics) == 0 {
 		return make(map[string]int32), nil
+	}
+	if s.atomicCounts {
+		counts, err := s.GetCountsBatch(ctx, entityType, []string{entityID}, metrics)
+		return counts[entityID], err
 	}
 
 	vals, err := s.redis.HMGet(ctx, sdsKey, metrics...).Result()
@@ -102,6 +104,10 @@ func parseInt32(s string) (int32, error) {
 
 // IsLiked 判断指定用户是否已给该实体点赞。
 func (s *CounterService) IsLiked(ctx context.Context, userID uint64, entityType, entityID string) (bool, error) {
+	if s.engagementDB != nil {
+		states, err := s.durableStates(ctx, userID, entityType, []string{entityID}, []string{"like"})
+		return states[entityID]["like"], err
+	}
 	chunk := ChunkOf(userID)
 	offset := BitOf(userID)
 	bmKey := BitmapKey("like", entityType, entityID, chunk)
@@ -114,6 +120,10 @@ func (s *CounterService) IsLiked(ctx context.Context, userID uint64, entityType,
 
 // IsFaved 判断指定用户是否已收藏该实体。
 func (s *CounterService) IsFaved(ctx context.Context, userID uint64, entityType, entityID string) (bool, error) {
+	if s.engagementDB != nil {
+		states, err := s.durableStates(ctx, userID, entityType, []string{entityID}, []string{"fav"})
+		return states[entityID]["fav"], err
+	}
 	chunk := ChunkOf(userID)
 	offset := BitOf(userID)
 	bmKey := BitmapKey("fav", entityType, entityID, chunk)
@@ -126,6 +136,10 @@ func (s *CounterService) IsFaved(ctx context.Context, userID uint64, entityType,
 
 // IsLikedAndFaved 通过 Pipeline 合并两组 GetBit 调用，减少一次网络往返。
 func (s *CounterService) IsLikedAndFaved(ctx context.Context, userID uint64, entityType, entityID string) (liked bool, faved bool, err error) {
+	if s.engagementDB != nil {
+		states, err := s.durableStates(ctx, userID, entityType, []string{entityID}, []string{"like", "fav"})
+		return states[entityID]["like"], states[entityID]["fav"], err
+	}
 	chunk := ChunkOf(userID)
 	offset := int64(BitOf(userID))
 	likeKey := BitmapKey("like", entityType, entityID, chunk)
@@ -157,49 +171,46 @@ func (s *CounterService) GetCountsBatch(ctx context.Context, entityType string, 
 	if len(entityIDs) == 0 {
 		return nil, nil
 	}
-
-	if s.atomicInteractions {
-		return s.readInteractionCountsBatch(ctx, entityType, entityIDs, metrics)
+	if s.engagementDB != nil {
+		return s.durableCounts(ctx, entityType, entityIDs, metrics)
 	}
-
 	pipe := s.redis.Pipeline()
 	type slot struct {
-		key string
 		eid string
 		cmd *redis.SliceCmd
 	}
 	cmds := make([]slot, len(entityIDs))
+	engagementMetrics := make([]string, 0, len(metrics))
+	otherMetrics := make([]string, 0, len(metrics))
+	for _, metric := range metrics {
+		if s.atomicCounts && (metric == "like" || metric == "fav") {
+			engagementMetrics = append(engagementMetrics, metric)
+		} else {
+			otherMetrics = append(otherMetrics, metric)
+		}
+	}
+	engagement := make([]*redis.SliceCmd, len(entityIDs))
 	for i, eid := range entityIDs {
-		k := SdsKey(entityType, eid)
-		cmds[i] = slot{key: k, eid: eid, cmd: pipe.HMGet(ctx, k, metrics...)}
+		cmds[i].eid = eid
+		if len(otherMetrics) > 0 {
+			cmds[i].cmd = pipe.HMGet(ctx, SdsKey(entityType, eid), otherMetrics...)
+		}
+		if len(engagementMetrics) > 0 {
+			engagement[i] = pipe.HMGet(ctx, engagementKey(entityType, eid), engagementMetrics...)
+		}
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, fmt.Errorf("pipeline exec: %w", err)
 	}
 
 	result := make(map[string]map[string]int32, len(entityIDs))
-	for _, sl := range cmds {
-		vals, err := sl.cmd.Result()
-		if err != nil || len(vals) != len(metrics) {
-			continue
+	for i, sl := range cmds {
+		counts := s.emptyCounts(metrics)
+		if sl.cmd != nil {
+			maps.Copy(counts, s.parseHashValues(otherMetrics, sl.cmd.Val()))
 		}
-		counts := make(map[string]int32, len(metrics))
-		for i, m := range metrics {
-			if vals[i] == nil {
-				counts[m] = 0
-			} else {
-				v, ok := vals[i].(string)
-				if !ok {
-					counts[m] = 0
-				} else {
-					n, convErr := parseInt32(v)
-					if convErr != nil {
-						counts[m] = 0
-					} else {
-						counts[m] = n
-					}
-				}
-			}
+		if engagement[i] != nil {
+			maps.Copy(counts, s.parseHashValues(engagementMetrics, engagement[i].Val()))
 		}
 		result[sl.eid] = counts
 	}

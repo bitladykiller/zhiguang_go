@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/jmoiron/sqlx"
+	"gorm.io/gorm"
 )
 
 // RepoWriter 定义关系写操作接口。
@@ -29,7 +29,7 @@ type RepoReader interface {
 type Repo interface {
 	RepoWriter
 	RepoReader
-	WithDB(db sqlx.ExtContext) *RelationRepository
+	WithDB(db *gorm.DB) *RelationRepository
 }
 
 // 编译期断言：*RelationRepository 实现了 Repo。

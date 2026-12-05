@@ -2,13 +2,12 @@ package knowpost
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"testing"
-	"time"
+
+	"github.com/zhiguang/app/pkg/testutil"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/jmoiron/sqlx"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -31,15 +30,6 @@ func newTestFeedService(t *testing.T, srv *miniredis.Miniredis) *KnowPostFeedSer
 		redis:  rdb,
 		logger: zap.NewNop(),
 	}
-}
-
-func mustMarshal(t *testing.T, v interface{}) []byte {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	return b
 }
 
 // ============================================================================
@@ -213,7 +203,7 @@ func TestMapRowsToItems_WithCounter(t *testing.T) {
 // ============================================================================
 
 func TestNewKnowPostFeedService(t *testing.T) {
-	svc := NewKnowPostFeedService(nil, nil, nil, nil, zap.NewNop(), nil)
+	svc := NewKnowPostFeedService(nil, nil, nil, zap.NewNop(), nil)
 	if svc == nil {
 		t.Fatal("NewKnowPostFeedService returned nil")
 	}
@@ -229,13 +219,10 @@ func TestFeedCacheTTLValues_FromConfig(t *testing.T) {
 			SafeSize:          20,
 			PublicPageTTLBase: 3,
 			PublicPageJitter:  2,
-			L2MineTTLBase:     12,
-			L2MineJitter:      3,
 		},
 	}
 	p := svc.feedCacheTTLValues()
-	if p.safeSize != 20 || p.publicTTLBase != 3 ||
-		p.mineL2Base != 12 {
+	if p.safeSize != 20 || p.publicTTLBase != 3 {
 		t.Fatalf("unexpected feedCacheParams from cfg: %+v", p)
 	}
 }
@@ -269,17 +256,12 @@ func TestInvalidateAfterPostMutation(t *testing.T) {
 	srv := miniredis.RunT(t)
 	svc := newTestFeedService(t, srv)
 	srv.Set("feed:public:version", "5")
-	srv.Set("feed:mine:version:1001", "3")
 
 	svc.InvalidateAfterPostMutation(context.Background(), 42, 1001)
 
 	gotPublic, _ := srv.Get("feed:public:version")
 	if gotPublic != "6" {
 		t.Errorf("public version = %s, want 6", gotPublic)
-	}
-	gotMine, _ := srv.Get("feed:mine:version:1001")
-	if gotMine != "4" {
-		t.Errorf("mine version = %s, want 4", gotMine)
 	}
 }
 
@@ -399,16 +381,6 @@ func TestCurrentPublicFeedVersion(t *testing.T) {
 	}
 }
 
-func TestCurrentMineFeedVersion(t *testing.T) {
-	srv := miniredis.RunT(t)
-	svc := newTestFeedService(t, srv)
-	srv.Set("feed:mine:version:2001", "3")
-	got := svc.currentMineFeedVersion(context.Background(), 2001)
-	if got != 3 {
-		t.Errorf("currentMineFeedVersion = %d, want 3", got)
-	}
-}
-
 // ============================================================================
 // 并发测试：mapRowsToItems / enrichItems 并发安全
 // ============================================================================
@@ -441,7 +413,7 @@ type publicFeedTestRepo struct {
 	calls int
 }
 
-func (r *publicFeedTestRepo) ListFeedPublic(_ context.Context, _, _ int) ([]KnowPostFeedRow, error) {
+func (r *publicFeedTestRepo) ListFeedPublic(_ context.Context, _ feedWindow) ([]KnowPostFeedRow, error) {
 	r.calls++
 	return r.rows, nil
 }
@@ -454,7 +426,7 @@ func TestGetPublicFeed_CachesEmptyPageUntilInvalidated(t *testing.T) {
 	ctx := context.Background()
 
 	for range 2 {
-		resp, err := svc.GetPublicFeed(ctx, 1, 10, nil)
+		resp, err := svc.GetPublicFeed(ctx, 1, 10, nil, "")
 		if err != nil || resp == nil || resp.Items == nil || len(resp.Items) != 0 || resp.HasMore || resp.Page != 1 || resp.Size != 10 {
 			t.Fatalf("empty page = %+v, err = %v", resp, err)
 		}
@@ -465,7 +437,7 @@ func TestGetPublicFeed_CachesEmptyPageUntilInvalidated(t *testing.T) {
 
 	repo.rows = []KnowPostFeedRow{{ID: 1}}
 	svc.InvalidateAfterPostMutation(ctx, 1, 42)
-	resp, err := svc.GetPublicFeed(ctx, 1, 10, nil)
+	resp, err := svc.GetPublicFeed(ctx, 1, 10, nil, "")
 	if err != nil || resp == nil || len(resp.Items) != 1 || resp.Items[0].ID != "1" || repo.calls != 2 {
 		t.Fatalf("page after invalidation = %+v, err = %v, DB calls = %d", resp, err, repo.calls)
 	}
@@ -535,7 +507,7 @@ func TestPublicFeedRedis_DoesNotLeakUserStateAcrossUsers(t *testing.T) {
 	svc.repo = repo
 	ctx := context.Background()
 	userOne := uint64(1)
-	respOne, err := svc.GetPublicFeed(ctx, 1, 10, &userOne)
+	respOne, err := svc.GetPublicFeed(ctx, 1, 10, &userOne, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,7 +520,7 @@ func TestPublicFeedRedis_DoesNotLeakUserStateAcrossUsers(t *testing.T) {
 
 	// 用户 2 命中同一份 Redis，必须看到属于自己的状态。
 	userTwo := uint64(2)
-	respTwo, err := svc.GetPublicFeed(ctx, 1, 10, &userTwo)
+	respTwo, err := svc.GetPublicFeed(ctx, 1, 10, &userTwo, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +535,7 @@ func TestPublicFeedRedis_DoesNotLeakUserStateAcrossUsers(t *testing.T) {
 	}
 
 	// 匿名访问不应带任何用户状态。
-	respAnon, err := svc.GetPublicFeed(ctx, 1, 10, nil)
+	respAnon, err := svc.GetPublicFeed(ctx, 1, 10, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,20 +590,24 @@ func TestHomeFeedUsesCurrentRelationsAndCompositeCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	repo := NewKnowPostRepository(sqlx.NewDb(db, "sqlmock"))
-	svc := NewKnowPostFeedService(repo, nil, nil, nil, zap.NewNop(), nil)
-	at := time.Unix(1800000000, 0).In(time.Local)
-	columns := []string{"id", "title", "description", "img_urls", "tags", "publish_time", "author_avatar", "author_nickname", "author_tag_json"}
-	query := "FROM following f JOIN know_posts p ON p.creator_id = f.to_user_id JOIN users u ON u.id = p.creator_id WHERE f.from_user_id = . AND f.rel_status = 1 AND p.status = . AND p.visible IN"
-	mock.ExpectQuery(query).WithArgs(42, "published", "public", "followers", 2).WillReturnRows(
+	repo := NewKnowPostRepository(testutil.GormDB(t, db))
+	svc := NewKnowPostFeedService(repo, nil, nil, zap.NewNop(), nil)
+	const at = 1800000000
+	columns := []string{"id", "title", "description", "img_urls", "tags", "published_unix", "author_avatar", "author_nickname", "author_tag_json"}
+	query := "FROM following f JOIN LATERAL"
+	recent := "SELECT id, creator_id, publish_time"
+	mock.ExpectQuery(recent).WithArgs("published", 32, 42, "public", "followers", 2).WillReturnRows(
 		sqlmock.NewRows(columns).AddRow(5, nil, nil, nil, nil, at, nil, "author", nil).AddRow(4, nil, nil, nil, nil, at, nil, "author", nil))
 	page, err := svc.GetHomeFeed(context.Background(), 42, "", 1)
 	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "5" || page.NextCursor != "t:1800000000:5" || !page.HasMore {
 		t.Fatalf("first page = %+v, err = %v", page, err)
 	}
-	mock.ExpectQuery(query).WithArgs(42, "published", "public", "followers", at.Format(time.DateTime), at.Format(time.DateTime), 5, 2).WillReturnRows(sqlmock.NewRows(columns))
+	mock.ExpectQuery(recent).WithArgs("published", at, at, 5, 32, 42, "public", "followers", 2).
+		WillReturnRows(sqlmock.NewRows(columns))
+	mock.ExpectQuery(query).WithArgs("published", "public", "followers", at, at, 5, 2, 42, 2).
+		WillReturnRows(sqlmock.NewRows(columns).AddRow(4, nil, nil, nil, nil, at, nil, "author", nil))
 	page, err = svc.GetHomeFeed(context.Background(), 42, page.NextCursor, 1)
-	if err != nil || len(page.Items) != 0 || page.HasMore {
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "4" || page.HasMore {
 		t.Fatalf("second page = %+v, err = %v", page, err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

@@ -8,7 +8,8 @@ import EmptyState from "@/components/ui/EmptyState";
 import Tag from "@/components/ui/Tag";
 import { useAuth } from "@/features/auth/AuthProvider";
 import AppLayout from "@/layouts/AppLayout";
-import { mockArticles } from "@/services/contentService";
+import FeedPageActions from "@/components/FeedPageActions";
+import { useArticleFeed } from "@/features/feed/useArticleFeed";
 import styles from "@/pages/PageStyles.module.css";
 import profile from "@/pages/ProfilePage.module.css";
 
@@ -16,7 +17,8 @@ const ProfilePage = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
 
-  const showcase = mockArticles.slice(0, 3);
+  const feed = useArticleFeed("mine", user?.id ?? null);
+  const showcase = feed.items;
   const totalLikes = showcase.reduce((sum, item) => sum + item.likes, 0);
   const totalFavorites = showcase.reduce((sum, item) => sum + item.favorites, 0);
 
@@ -56,25 +58,31 @@ const ProfilePage = () => {
             </section>
 
             <div className={clsx(profile.statRow, "rise", "d3")}>
-              <MetricCard label="代表知文 / POSTS" value={String(showcase.length)} caption="灯下最能代表你的三篇沉淀" />
-              <MetricCard label="获赞 / LIKES" value={totalLikes.toLocaleString()} caption="来自代表知文的累计点亮" />
-              <MetricCard label="被收藏 / SAVED" value={totalFavorites.toLocaleString()} caption="被其他夜读者收入书架的次数" />
+              <MetricCard label="已加载知文 / POSTS" value={String(showcase.length)} caption="当前列表中的已发布知文" />
+              <MetricCard label="获赞 / LIKES" value={totalLikes.toLocaleString()} caption="当前列表中的累计点赞" />
+              <MetricCard label="被收藏 / SAVED" value={totalFavorites.toLocaleString()} caption="当前列表中的累计收藏" />
             </div>
 
             <section className={clsx("rise", "d4")}>
               <header className={styles.sectionHead}>
                 <div className={styles.sectionTitle}>
                   <span className={styles.chapter}>藏卷 · WORKS</span>
-                  <h2>代表知文</h2>
-                  <p>个人主页默认展示最近沉淀内容。</p>
+                  <h2>我的已发布</h2>
                 </div>
                 <span className={styles.sectionRule} aria-hidden="true" />
               </header>
-              <div className={styles.grid}>
-                {showcase.map((article) => (
-                  <ArticleCard key={article.id} article={article} />
-                ))}
-              </div>
+              {showcase.length > 0 ? (
+                <div className={styles.grid}>
+                  {showcase.map((article) => (
+                    <ArticleCard key={article.id} article={article} editable />
+                  ))}
+                </div>
+              ) : feed.loading ? (
+                <EmptyState busy title="正在加载" description="正在读取已发布知文。" />
+              ) : !feed.error ? (
+                <EmptyState title="暂无已发布知文" description="发布的知文会显示在这里。" />
+              ) : null}
+              <FeedPageActions {...feed} />
             </section>
           </>
         ) : (

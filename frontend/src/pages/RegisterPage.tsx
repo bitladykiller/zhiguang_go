@@ -10,46 +10,19 @@ import styles from "@/pages/PageStyles.module.css";
 import auth from "@/pages/AuthPages.module.css";
 
 const RegisterPage = () => {
-  const [account, setAccount] = useState("new@zhiguang.local");
+  const [account, setAccount] = useState("");
   const [password, setPassword] = useState("");
-  const [code, setCode] = useState("");
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const [sendingCode, setSendingCode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const { register, sendCode } = useAuth();
+  const { register } = useAuth();
   const navigate = useNavigate();
-
-  const requestCode = async () => {
-    setError("");
-    setMessage("");
-    if (!account.trim()) {
-      setError("请先填写邮箱或手机号。");
-      return;
-    }
-
-    setSendingCode(true);
-    try {
-      const expireSeconds = await sendCode(account.trim(), "REGISTER");
-      setMessage(`验证码已发送，${expireSeconds} 秒内有效。`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "验证码发送失败，请稍后重试。");
-    } finally {
-      setSendingCode(false);
-    }
-  };
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError("");
-    setMessage("");
 
     if (!account.trim()) {
       setError("请输入邮箱或手机号。");
-      return;
-    }
-    if (!code.trim()) {
-      setError("请输入验证码。");
       return;
     }
     if (!password) {
@@ -59,7 +32,7 @@ const RegisterPage = () => {
 
     setSubmitting(true);
     try {
-      await register({ account: account.trim(), password, code: code.trim() });
+      await register({ account: account.trim(), password });
       navigate("/profile");
     } catch (err) {
       setError(err instanceof Error ? err.message : "注册失败，请稍后重试。");
@@ -88,9 +61,6 @@ const RegisterPage = () => {
             把你的经验，铸成
             <em className="gilded">可复用的光</em>。
           </h1>
-          <p className={clsx("rise", "d4")}>
-            注册流程已接入后端验证码与令牌签发，成功后会直接进入登录态。
-          </p>
           <ul className={clsx(auth.points, "rise", "d5")}>
             <li>发布结构清晰、可被检索与收藏的知文。</li>
             <li>用学习星轨追踪自己的成长路径。</li>
@@ -113,29 +83,27 @@ const RegisterPage = () => {
           <div className={auth.form}>
             <label className={styles.field}>
               <span>邮箱或手机号 · ACCOUNT</span>
-              <input className={styles.input} value={account} onChange={(event) => setAccount(event.target.value)} />
+              <input
+                className={styles.input}
+                autoComplete="username"
+                value={account}
+                onChange={(event) => setAccount(event.target.value)}
+              />
             </label>
             <label className={styles.field}>
               <span>密码 · PASSWORD</span>
               <input
                 className={styles.input}
                 type="password"
+                autoComplete="new-password"
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
                 placeholder="至少 8 位，包含字母和数字"
               />
             </label>
-            <label className={styles.field}>
-              <span>验证码 · CODE</span>
-              <input className={styles.input} value={code} onChange={(event) => setCode(event.target.value)} />
-            </label>
-            {message ? <div className={styles.message}>{message}</div> : null}
             {error ? <div className={styles.error}>{error}</div> : null}
-            <Button type="button" variant="secondary" onClick={requestCode} disabled={sendingCode}>
-              {sendingCode ? "发送中..." : "发送验证码"}
-            </Button>
             <Button type="submit" disabled={submitting}>
-              {submitting ? "正在注册..." : "落笔为星，注册进入"}
+              {submitting ? "正在注册..." : "注册"}
             </Button>
           </div>
           <p className={auth.linkText}>

@@ -63,7 +63,7 @@ type AggregationConsumer struct {
 	wg      sync.WaitGroup
 }
 
-// NewAggregationConsumer 创建 AggregationConsumer 实例。
+// NewAggregationConsumer 创建聚合消费者，缺少 Reader、服务或 Redis 时返回 nil。
 func NewAggregationConsumer(
 	reader *kafka.Reader,
 	service *CounterService,

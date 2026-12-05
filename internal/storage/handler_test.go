@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,28 +19,23 @@ import (
 type mockStorageSvc struct {
 	presignURL string
 	objectKey  string
-	publicURL  string
 	expiry     time.Duration
 	err        error
 }
 
-func (m *mockStorageSvc) GeneratePresignedPutURL(objectKey string, expiry time.Duration) (string, error) {
+func (m *mockStorageSvc) PresignUpload(_ context.Context, objectKey, contentType string) (string, error) {
 	if m.err != nil {
 		return "", m.err
 	}
 	return m.presignURL, nil
 }
 
-func (m *mockStorageSvc) GeneratePresignedGetURL(objectKey string, expiry time.Duration) (string, error) {
+func (m *mockStorageSvc) PresignDownload(_ context.Context, objectKey string) (string, error) {
 	return m.presignURL, nil
 }
 
-func (m *mockStorageSvc) GenerateObjectKey(folder, fileName string) string {
+func (m *mockStorageSvc) GenerateObjectKey(_ uint64, folder, fileName string) string {
 	return m.objectKey
-}
-
-func (m *mockStorageSvc) PublicURL(objectKey string) string {
-	return m.publicURL
 }
 
 func (m *mockStorageSvc) PresignExpiry() time.Duration {
@@ -48,7 +44,7 @@ func (m *mockStorageSvc) PresignExpiry() time.Duration {
 
 // --- helpers ---
 
-func setupStorageRouter(svc StorageServiceInterface) *gin.Engine {
+func setupStorageRouter(svc ObjectStorage) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	h := NewStorageHandler(svc)
@@ -66,7 +62,6 @@ func TestPresign_Success(t *testing.T) {
 	svc := &mockStorageSvc{
 		presignURL: "https://presign.example.com/upload",
 		objectKey:  "images/abc123_test.jpg",
-		publicURL:  "https://cdn.example.com/images/abc123_test.jpg",
 		expiry:     10 * time.Minute,
 	}
 	gin.SetMode(gin.TestMode)
@@ -90,10 +85,10 @@ func TestPresign_Success(t *testing.T) {
 	var resp struct {
 		Code int `json:"code"`
 		Data struct {
-			UploadURL string `json:"upload_url"`
-			ObjectKey string `json:"object_key"`
-			PublicURL string `json:"public_url"`
-			ExpireAt  string `json:"expire_at"`
+			UploadURL string            `json:"upload_url"`
+			ObjectKey string            `json:"object_key"`
+			Headers   map[string]string `json:"headers"`
+			ExpireAt  string            `json:"expire_at"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
@@ -108,8 +103,8 @@ func TestPresign_Success(t *testing.T) {
 	if resp.Data.ObjectKey != "images/abc123_test.jpg" {
 		t.Errorf("ObjectKey = %q", resp.Data.ObjectKey)
 	}
-	if resp.Data.PublicURL != "https://cdn.example.com/images/abc123_test.jpg" {
-		t.Errorf("PublicURL = %q", resp.Data.PublicURL)
+	if resp.Data.Headers["Content-Type"] != "image/jpeg" {
+		t.Fatalf("headers = %v", resp.Data.Headers)
 	}
 	if resp.Data.ExpireAt == "" {
 		t.Error("ExpireAt should not be empty")
@@ -240,7 +235,6 @@ func TestPresign_FolderOptional(t *testing.T) {
 	svc := &mockStorageSvc{
 		presignURL: "https://presign.example.com/upload",
 		objectKey:  "uploads/uuid_test.jpg",
-		publicURL:  "https://cdn.example.com/uploads/uuid_test.jpg",
 		expiry:     10 * time.Minute,
 	}
 	gin.SetMode(gin.TestMode)

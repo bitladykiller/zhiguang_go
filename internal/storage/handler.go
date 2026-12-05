@@ -1,7 +1,9 @@
 package storage
 
 import (
+	"mime"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,27 +21,24 @@ var allowedExtensions = map[string]bool{
 	".pdf": true, ".doc": true, ".docx": true,
 }
 
-// StorageHandler 暴露 OSS 存储相关 HTTP 接口。
+var folderPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$`)
+
 type StorageHandler struct {
-	svc StorageServiceInterface
+	svc ObjectStorage
 }
 
-// NewStorageHandler 创建 OSS 存储处理器实例。
-func NewStorageHandler(svc StorageServiceInterface) *StorageHandler {
+func NewStorageHandler(svc ObjectStorage) *StorageHandler {
 	return &StorageHandler{svc: svc}
 }
 
-// RegisterRoutes 在给定的路由组下注册 OSS 存储相关 HTTP 接口。
 func (h *StorageHandler) RegisterRoutes(r *gin.RouterGroup) {
 	st := r.Group("/storage")
-	{
-		st.POST("/presign", h.Presign)
-	}
+	st.POST("/presign", h.Presign)
+	st.GET("/download", h.Download)
 }
 
-// Presign 处理 POST /storage/presign，生成 OSS 直传预签名 URL。
 func (h *StorageHandler) Presign(c *gin.Context) {
-	_, ok := middleware.GetUserID(c)
+	uid, ok := middleware.GetUserID(c)
 	if !ok {
 		response.Error(c, errcode.ErrUnauthorized)
 		return
@@ -54,43 +53,63 @@ func (h *StorageHandler) Presign(c *gin.Context) {
 		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid request"))
 		return
 	}
-
 	if !isValidFileName(req.FileName) {
 		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid file name"))
 		return
 	}
-
-	objectKey := h.svc.GenerateObjectKey(req.Folder, req.FileName)
-	expiry := h.svc.PresignExpiry()
-
-	uploadURL, err := h.svc.GeneratePresignedPutURL(objectKey, expiry)
+	if req.Folder != "" && (len(req.Folder) > 100 || !folderPattern.MatchString(req.Folder)) {
+		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid folder"))
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(req.ContentType)
+	if err != nil || !strings.Contains(mediaType, "/") {
+		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid content type"))
+		return
+	}
+	key := h.svc.GenerateObjectKey(uid, req.Folder, req.FileName)
+	uploadURL, err := h.svc.PresignUpload(c.Request.Context(), key, req.ContentType)
 	if err != nil {
 		middleware.RecordError(c, err)
 		response.Error(c, httputil.ToAppError(err))
 		return
 	}
-
+	c.Header("Cache-Control", "no-store")
 	response.Created(c, StoragePresignResponse{
 		UploadURL: uploadURL,
-		ObjectKey: objectKey,
-		PublicURL: h.svc.PublicURL(objectKey),
-		ExpireAt:  time.Now().Add(expiry),
+		ObjectKey: key,
+		Headers:   map[string]string{"Content-Type": req.ContentType},
+		ExpireAt:  time.Now().Add(h.svc.PresignExpiry()),
 	})
 }
 
-// isValidFileName 对上传文件名称做白名单校验，防止路径遍历和非法扩展名。
-func isValidFileName(fileName string) bool {
-	if fileName == "" {
-		return false
+func (h *StorageHandler) Download(c *gin.Context) {
+	uid, ok := middleware.GetUserID(c)
+	if !ok {
+		response.Error(c, errcode.ErrUnauthorized)
+		return
 	}
-	if len(fileName) > 255 {
-		return false
+	if h.svc == nil {
+		response.Error(c, errcode.ErrServiceUnavailable.WithMsg("storage service is unavailable"))
+		return
 	}
-	if strings.Contains(fileName, "../") || strings.Contains(fileName, "..\\") ||
-		strings.Contains(fileName, "/") || strings.Contains(fileName, "\\") {
-		return false
+	key := c.Query("object_key")
+	if !ownsObject(uid, key) {
+		response.Error(c, errcode.ErrForbidden)
+		return
 	}
+	signed, err := h.svc.PresignDownload(c.Request.Context(), key)
+	if err != nil {
+		middleware.RecordError(c, err)
+		response.Error(c, httputil.ToAppError(err))
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	response.Success(c, gin.H{"download_url": signed, "expire_at": time.Now().Add(h.svc.PresignExpiry())})
+}
 
-	ext := strings.ToLower(filepath.Ext(fileName))
-	return allowedExtensions[ext]
+func isValidFileName(name string) bool {
+	if name == "" || len(name) > 255 || strings.ContainsAny(name, "/\\\x00\r\n") {
+		return false
+	}
+	return allowedExtensions[strings.ToLower(filepath.Ext(name))]
 }

@@ -1,0 +1,118 @@
+x-mysql-replica: &mysql-replica
+  image: mysql:8.0.30
+  restart: unless-stopped
+  entrypoint: ["/bin/bash", "/opt/zhiguang/start-replica.sh"]
+  depends_on:
+    mysql:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "/bin/sh", "/opt/zhiguang/check-replica.sh"]
+    interval: 5s
+    timeout: 4s
+    retries: 15
+    start_period: 15s
+  networks: [backend]
+
+x-es-node: &es-node
+  image: elasticsearch:8.5.0
+  restart: unless-stopped
+  environment: &es-env
+    cluster.name: docker-cluster
+    discovery.seed_hosts: elasticsearch,elasticsearch-2,elasticsearch-3
+    xpack.security.enabled: "false"
+    ES_JAVA_OPTS: -Xms512m -Xmx512m
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost:9200/_cluster/health?local=true"]
+    interval: 5s
+    timeout: 4s
+    retries: 20
+    start_period: 15s
+  networks: [backend]
+
+x-app-search: &app-search
+  environment:
+    ZG_ES_URIS: '${ZG_ES_URIS:-["http://elasticsearch:9200","http://elasticsearch-2:9200","http://elasticsearch-3:9200"]}'
+  depends_on:
+    elasticsearch-init:
+      condition: service_completed_successfully
+
+services:
+  app: *app-search
+  app-secondary: *app-search
+
+  mysql-replica-1:
+    <<: *mysql-replica
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env.local}
+      MYSQL_USER: zhiguang
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env.local}
+      MYSQL_DATABASE: zhiguang
+    command: ["--server-id=2", "--read-only=ON", "--relay-log=relay-bin", "--replica-parallel-workers=1", "--replicate-wild-do-table=zhiguang.%", "--binlog-expire-logs-seconds=604800"]
+    volumes:
+      - mysql_replica_1:/var/lib/mysql
+      - ./docker/mysql/start-replica.sh:/opt/zhiguang/start-replica.sh:ro
+      - ./docker/mysql/init-replica.sh:/opt/zhiguang/init-replica.sh:ro
+      - ./docker/mysql/check-replica.sh:/opt/zhiguang/check-replica.sh:ro
+
+  mysql-replica-2:
+    <<: *mysql-replica
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env.local}
+      MYSQL_USER: zhiguang
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env.local}
+      MYSQL_DATABASE: zhiguang
+    command: ["--server-id=3", "--read-only=ON", "--relay-log=relay-bin", "--replica-parallel-workers=1", "--replicate-wild-do-table=zhiguang.%", "--binlog-expire-logs-seconds=604800"]
+    volumes:
+      - mysql_replica_2:/var/lib/mysql
+      - ./docker/mysql/start-replica.sh:/opt/zhiguang/start-replica.sh:ro
+      - ./docker/mysql/init-replica.sh:/opt/zhiguang/init-replica.sh:ro
+      - ./docker/mysql/check-replica.sh:/opt/zhiguang/check-replica.sh:ro
+
+  elasticsearch:
+    <<: *es-node
+    environment:
+      <<: *es-env
+      discovery.type: multi-node
+      node.name: elasticsearch
+    entrypoint: ["/bin/tini", "--", "/bin/bash", "/opt/zhiguang/start-seed.sh"]
+    command: []
+    volumes:
+      - ./docker/elasticsearch/start-seed.sh:/opt/zhiguang/start-seed.sh:ro
+
+  elasticsearch-2:
+    <<: *es-node
+    environment:
+      <<: *es-env
+      node.name: elasticsearch-2
+    volumes:
+      - es_node_2:/usr/share/elasticsearch/data
+
+  elasticsearch-3:
+    <<: *es-node
+    environment:
+      <<: *es-env
+      node.name: elasticsearch-3
+    volumes:
+      - es_node_3:/usr/share/elasticsearch/data
+
+  elasticsearch-init:
+    image: elasticsearch:8.5.0
+    restart: "no"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      elasticsearch-2:
+        condition: service_healthy
+      elasticsearch-3:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/opt/zhiguang/init-replicas.sh"]
+    command: []
+    volumes:
+      - ./docker/elasticsearch/init-replicas.sh:/opt/zhiguang/init-replicas.sh:ro
+    networks: [backend]
+
+volumes:
+  mysql_replica_1:
+  mysql_replica_2:
+  es_node_2:
+  es_node_3:

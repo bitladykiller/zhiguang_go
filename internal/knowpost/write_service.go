@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/outbox"
 	"github.com/zhiguang/app/pkg/contextutil"
@@ -157,34 +157,26 @@ func (s *KnowPostService) claimDraftIdempotency(ctx context.Context, idemKey, pe
 	}
 }
 
-// ConfirmContent 在用户上传内容后记录 OSS 对象元数据。
-func (s *KnowPostService) ConfirmContent(ctx context.Context, creatorID, id uint64, objectKey, etag, sha256 string, size uint64) error {
-	post := &KnowPost{
-		ID:               id,
-		CreatorID:        creatorID,
-		ContentObjectKey: &objectKey,
-		ContentEtag:      &etag,
-		ContentSize:      &size,
-		ContentSha256:    &sha256,
-		ContentURL:       jsonutil.StrPtr(s.publicURL(objectKey)),
-		UpdateTime:       time.Now(),
-	}
+const maxBodyBytes = 256 << 10
 
-	affected, err := s.repo.UpdateContent(ctx, post)
+func (s *KnowPostService) SaveContent(ctx context.Context, creatorID, id uint64, body string) error {
+	if len(body) > maxBodyBytes || strings.TrimSpace(body) == "" {
+		return errcode.ErrBadRequest.WithMsg("body must be nonempty and at most 256 KiB")
+	}
+	err := s.runKnowPostTx(ctx, id, outboxTypeKnowPostContentUpdated, func(repo Repo) error {
+		ok, err := repo.SaveContent(ctx, id, creatorID, body)
+		if err != nil {
+			return fmt.Errorf("save post body: %w", err)
+		}
+		if !ok {
+			return errcode.ErrNotFound.WithMsg("post not found or permission denied")
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("confirm content: update: %w", err)
+		return err
 	}
-	if affected == 0 {
-		return errcode.ErrNotFound.WithMsg("draft not found or permission denied")
-	}
-
 	s.invalidateCache(ctx, id)
-	s.invalidateFeedCaches(ctx, id, creatorID)
-
-	if s.auditLog != nil {
-		s.auditLog.LogAction(ctx, "delete_post", int64(creatorID), "knowpost", strconv.FormatUint(id, 10), "delete knowpost")
-	}
-
 	return nil
 }
 
@@ -224,7 +216,9 @@ func (s *KnowPostService) UpdateMetadata(ctx context.Context, creatorID, id uint
 	}
 
 	s.invalidateCache(ctx, id)
-	s.invalidateFeedCaches(ctx, id, creatorID)
+	if req.Title != nil || req.Description != nil || req.Tags != nil || req.ImgUrls != nil || req.Visible != nil {
+		s.invalidateFeedCaches(ctx, id, creatorID)
+	}
 	return nil
 }
 
@@ -273,7 +267,6 @@ func (s *KnowPostService) UpdateTop(ctx context.Context, creatorID, id uint64, i
 		return err
 	}
 	s.invalidateCache(ctx, id)
-	s.invalidateFeedCaches(ctx, id, creatorID)
 	return nil
 }
 
@@ -360,8 +353,27 @@ func (s *KnowPostService) runKnowPostTxWithPayload(
 		Payload:       json.RawMessage(payload),
 	}
 	allEvents := append([]outbox.OutboxEvent{baseEvent}, extraEvents...)
-	return outbox.RunInTx(ctx, s.db, func(tx *sqlx.Tx) error {
-		return mutate(s.repo.WithDB(tx))
+	return outbox.RunInTx(ctx, s.db, func(tx *gorm.DB) error {
+		if err := mutate(s.repo.WithDB(tx)); err != nil {
+			return err
+		}
+		if s.videosEnabled {
+			switch eventType {
+			case outboxTypeKnowPostPublished:
+				var uploading int64
+				if err := tx.Model(&videoUpload{}).Where("post_id = ? AND active_slot = 1 AND state <> 'ready' AND (state NOT IN ('uploading', 'initializing') OR expires_at > UTC_TIMESTAMP(6))", id).Count(&uploading).Error; err != nil {
+					return err
+				}
+				if uploading != 0 {
+					return errcode.ErrConflict.WithMsg("请完成或取消视频上传后再发布")
+				}
+			case outboxTypeKnowPostDeleted:
+				if err := cancelVideo(tx, id, "", true); err != nil {
+					return err
+				}
+			}
+		}
+		return outbox.EnqueueKnowPostSearch(ctx, tx, id)
 	}, allEvents)
 }
 

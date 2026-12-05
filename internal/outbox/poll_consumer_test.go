@@ -3,11 +3,13 @@ package outbox
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/zhiguang/app/pkg/testutil"
+
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/jmoiron/sqlx"
 )
 
 type mockRowHandler struct {
@@ -30,9 +32,9 @@ func TestPollConsumer_New_NilHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
-	if c := NewPollConsumer(sqlxDB, "topic", nil, nil, time.Second, 10); c != nil {
+	if c := NewPollConsumer(ormDB, "topic", nil, nil, time.Second, 10); c != nil {
 		t.Error("expected nil for nil handler")
 	}
 }
@@ -43,9 +45,9 @@ func TestPollConsumer_New_Defaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
-	c := NewPollConsumer(sqlxDB, "topic", &mockRowHandler{}, nil, 0, 0)
+	c := NewPollConsumer(ormDB, "topic", &mockRowHandler{}, nil, 0, 0)
 	if c == nil {
 		t.Fatal("expected non-nil consumer")
 	}
@@ -68,7 +70,7 @@ func TestPollConsumer_Poll_Success(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectQuery(`SELECT id, aggregate_type, aggregate_id, type, payload FROM outbox WHERE type = \? AND id > \? ORDER BY id LIMIT \?`).
 		WithArgs("test_topic", uint64(0), 10).
@@ -89,7 +91,7 @@ func TestPollConsumer_Poll_Success(t *testing.T) {
 		},
 	}
 
-	c := NewPollConsumer(sqlxDB, "test_topic", handler, nil, time.Minute, 10)
+	c := NewPollConsumer(ormDB, "test_topic", handler, nil, time.Minute, 10)
 	rows, err := c.poll(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -100,6 +102,7 @@ func TestPollConsumer_Poll_Success(t *testing.T) {
 
 	for _, row := range rows {
 		r := Row{
+			ID:            strconv.FormatUint(row.ID, 10),
 			AggregateType: row.AggregateType,
 			AggregateID:   row.AggregateID,
 			Type:          row.Type,
@@ -124,13 +127,13 @@ func TestPollConsumer_Poll_DBError(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectQuery(`SELECT id, aggregate_type, aggregate_id, type, payload FROM outbox WHERE type = \? AND id > \? ORDER BY id LIMIT \?`).
 		WithArgs("test_topic", uint64(0), 10).
 		WillReturnError(errors.New("connection lost"))
 
-	c := NewPollConsumer(sqlxDB, "test_topic", &mockRowHandler{}, nil, time.Minute, 10)
+	c := NewPollConsumer(ormDB, "test_topic", &mockRowHandler{}, nil, time.Minute, 10)
 	_, err = c.poll(context.Background(), 0)
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -147,7 +150,7 @@ func TestPollConsumer_HandleRowError_Continues(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectQuery(`SELECT id, aggregate_type, aggregate_id, type, payload FROM outbox WHERE type = \? AND id > \? ORDER BY id LIMIT \?`).
 		WithArgs("test_topic", uint64(0), 10).
@@ -168,7 +171,7 @@ func TestPollConsumer_HandleRowError_Continues(t *testing.T) {
 		},
 	}
 
-	c := NewPollConsumer(sqlxDB, "test_topic", handler, nil, time.Minute, 10)
+	c := NewPollConsumer(ormDB, "test_topic", handler, nil, time.Minute, 10)
 	rows, pollErr := c.poll(context.Background(), 0)
 	if pollErr != nil {
 		t.Fatalf("unexpected error: %v", pollErr)
@@ -204,7 +207,7 @@ func TestPollConsumer_EmptyResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectQuery(`SELECT id, aggregate_type, aggregate_id, type, payload FROM outbox WHERE type = \? AND id > \? ORDER BY id LIMIT \?`).
 		WithArgs("test_topic", uint64(0), 10).
@@ -216,7 +219,7 @@ func TestPollConsumer_EmptyResult(t *testing.T) {
 		},
 	}
 
-	c := NewPollConsumer(sqlxDB, "test_topic", handler, nil, time.Minute, 10)
+	c := NewPollConsumer(ormDB, "test_topic", handler, nil, time.Minute, 10)
 	rows, pollErr := c.poll(context.Background(), 0)
 	if pollErr != nil {
 		t.Fatalf("unexpected error: %v", pollErr)
@@ -232,7 +235,7 @@ func TestPollConsumer_ContextCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	handler := &mockRowHandler{
 		fn: func(ctx context.Context, row Row) error {
@@ -240,7 +243,7 @@ func TestPollConsumer_ContextCancelled(t *testing.T) {
 		},
 	}
 
-	c := NewPollConsumer(sqlxDB, "test_topic", handler, nil, time.Millisecond, 10)
+	c := NewPollConsumer(ormDB, "test_topic", handler, nil, time.Millisecond, 10)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -255,9 +258,9 @@ func TestNewPollConsumerWithTopic_Defaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
-	c := NewPollConsumer(sqlxDB, "topic", &mockRowHandler{}, nil, 0, 0)
+	c := NewPollConsumer(ormDB, "topic", &mockRowHandler{}, nil, 0, 0)
 	if c == nil {
 		t.Fatal("expected non-nil consumer")
 	}
@@ -269,7 +272,7 @@ func TestPollConsumerWithTopic_Poll_Success(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectQuery(`SELECT id, aggregate_type, aggregate_id, type, payload FROM outbox WHERE type = \? AND id > \? ORDER BY id LIMIT \?`).
 		WithArgs("test_topic", uint64(0), 10).
@@ -290,7 +293,7 @@ func TestPollConsumerWithTopic_Poll_Success(t *testing.T) {
 		},
 	}
 
-	c := NewPollConsumer(sqlxDB, "test_topic", handler, nil, time.Minute, 10)
+	c := NewPollConsumer(ormDB, "test_topic", handler, nil, time.Minute, 10)
 	rows, err := c.poll(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -336,14 +339,14 @@ func TestDirectPollConsumer_Alias_PollOnce_Empty(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectQuery(`SELECT id, aggregate_type, aggregate_id, type, payload FROM outbox WHERE type = \? AND id > \? ORDER BY id LIMIT \?`).
 		WithArgs("test_topic", uint64(0), 10).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "aggregate_type", "aggregate_id", "type", "payload"}))
 
-	_ = NewDirectPollConsumer(sqlxDB, "test_topic", 10, time.Minute, &mockRowHandler{}, nil)
-	rows, pollErr := NewPollConsumer(sqlxDB, "test_topic", &mockRowHandler{}, nil, time.Minute, 10).poll(context.Background(), 0)
+	_ = NewDirectPollConsumer(ormDB, "test_topic", 10, time.Minute, &mockRowHandler{}, nil)
+	rows, pollErr := NewPollConsumer(ormDB, "test_topic", &mockRowHandler{}, nil, time.Minute, 10).poll(context.Background(), 0)
 	if pollErr != nil {
 		t.Fatalf("unexpected error: %v", pollErr)
 	}
@@ -358,9 +361,9 @@ func TestDirectPollConsumer_Alias_ContextCancelled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
-	c := NewDirectPollConsumer(sqlxDB, "test_topic", 10, time.Millisecond, &mockRowHandler{}, nil)
+	c := NewDirectPollConsumer(ormDB, "test_topic", 10, time.Millisecond, &mockRowHandler{}, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 

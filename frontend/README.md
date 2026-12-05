@@ -41,7 +41,7 @@ npm run lint
 ## 认证流程
 
 - 登录：`POST /api/v1/auth/login`，前端提交 `identifier`、`identifier_type`、`password`，成功后保存用户资料和 token pair。
-- 注册：先通过 `POST /api/v1/auth/send-code` 发送 `REGISTER` 场景验证码，再提交 `POST /api/v1/auth/register`；前端要求设置密码，便于后续直接密码登录。
+- 注册直接提交邮箱或手机号及密码到 `POST /api/v1/auth/register`，成功后自动登录。
 - 访问受保护接口：`src/services/apiClient.ts` 会自动从 `zhiguang.auth` 读取 access token 并写入 `Authorization` 请求头。
 - 刷新：当接口返回 401 时，前端使用 refresh token 调用 `/api/v1/auth/refresh`，保存新 token pair 后重试原请求一次。
 - 登出：调用 `/api/v1/auth/logout` 吊销当前 refresh token，随后清理本地 `zhiguang.user` 和 `zhiguang.auth`。

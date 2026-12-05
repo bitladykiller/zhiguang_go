@@ -6,14 +6,19 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
 	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/internal/canal"
+	"github.com/zhiguang/app/internal/counter"
 	"github.com/zhiguang/app/internal/database"
+	"github.com/zhiguang/app/internal/discussion"
+	"github.com/zhiguang/app/internal/knowpost"
 	"github.com/zhiguang/app/internal/messaging"
 	"github.com/zhiguang/app/internal/outbox"
 	"github.com/zhiguang/app/internal/server"
+	"github.com/zhiguang/app/internal/storage"
 	"github.com/zhiguang/app/pkg/config"
 	pkgmw "github.com/zhiguang/app/pkg/middleware"
 )
@@ -33,7 +38,7 @@ func InitializeApp(configPath string) (*server.App, error) {
 		return nil, vErr
 	}
 
-	db, err := database.NewDB(&cfg.Database, logger)
+	db, dbPool, err := database.NewDB(&cfg.Database, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -41,12 +46,14 @@ func InitializeApp(configPath string) (*server.App, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	if mErr := database.RunMigrations(db, logger); mErr != nil {
-		return nil, fmt.Errorf("database migration: %w", mErr)
+	counterRedis := redisClient
+	if cfg.CounterRedis != nil {
+		counterRedis = database.NewLazyRedisClient(cfg.CounterRedis)
 	}
 
-	canalOutboxWriter := messaging.NewTopicWriter(&cfg.Kafka, outbox.CanalOutboxTopic, false)
+	if mErr := database.RunMigrations(dbPool, logger); mErr != nil {
+		return nil, fmt.Errorf("database migration: %w", mErr)
+	}
 
 	hotKeyDetector := cache.NewHotKeyDetector(&cfg.Cache.HotKey, redisClient, logger)
 
@@ -60,29 +67,47 @@ func InitializeApp(configPath string) (*server.App, error) {
 		return nil, err
 	}
 
-	counterHandler, counterSvc := initCounter(db, redisClient, idGen, cfg, logger)
+	counterSvc := counter.NewDurableCounterService(db, counterRedis, &cfg.Counter, logger)
+	migrationCtx, cancelMigration := context.WithTimeout(context.Background(), 10*time.Minute)
+	err = counterSvc.ImportEngagement(migrationCtx)
+	cancelMigration()
+	if err != nil {
+		return nil, fmt.Errorf("migrate engagement counters: %w", err)
+	}
+	engagementWriter := &kafka.Writer{
+		Addr: kafka.TCP(cfg.Kafka.Brokers...), Topic: counter.EngagementTopic, Balancer: &kafka.Hash{},
+		RequiredAcks: kafka.RequireAll, BatchTimeout: 2 * time.Millisecond, MaxAttempts: 1,
+		WriteTimeout: 500 * time.Millisecond, ReadTimeout: 500 * time.Millisecond,
+	}
+	counterHandler := counter.NewEngagementHandler(counterSvc, counter.NewEngagementProducer(engagementWriter, logger))
 
-	kpHandler, _, _ := initKnowPost(db, redisClient, hotKeyDetector, cfg, idGen, counterSvc, logger)
+	objectStorage := initStorage(cfg, logger)
+	kpHandler, kpSvc, feedSvc := initKnowPost(db, redisClient, hotKeyDetector, cfg, idGen, counterSvc, logger)
+	kpSvc.EnableVideos()
+	var videos *knowpost.VideoService
+	storageHandler := storage.NewStorageHandler(nil)
+	if objectStorage != nil {
+		storageHandler = storage.NewStorageHandler(objectStorage)
+		kpHandler.SetImageStore(objectStorage)
+		videos = knowpost.NewVideoService(db, objectStorage, logger)
+		kpHandler.SetVideos(videos)
+	}
+	relHandler, relSvc := initRelation(db, redisClient, idGen, logger, &cfg.Relation)
 
-	relHandler, _ := initRelation(db, redisClient, idGen, logger, &cfg.Relation)
+	searchHandler, searchWorker, searchOutboxConsumer, relationOutboxConsumer := initSearch(db, counterRedis, counterSvc, cfg, logger)
 
-	initCtx, initCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer initCancel()
-	searchHandler, searchOutboxConsumer, relationOutboxConsumer := initSearch(initCtx, db, redisClient, counterSvc, cfg, logger)
-
-	llmHandler := initLLM(cfg, logger)
-	storageHandler := initStorage(cfg, logger)
 	profileHandler := initProfile(db)
+	discussionWorker := discussion.NewWorker(db, logger)
 
 	handlerSet := &server.HandlerSet{
-		Auth:     authHandler,
-		KnowPost: kpHandler,
-		Counter:  counterHandler,
-		Relation: relHandler,
-		Search:   searchHandler,
-		LLM:      llmHandler,
-		Storage:  storageHandler,
-		Profile:  profileHandler,
+		Auth:       authHandler,
+		KnowPost:   kpHandler,
+		Discussion: discussion.NewHandler(discussion.NewService(db, idGen)),
+		Counter:    counterHandler,
+		Relation:   relHandler,
+		Search:     searchHandler,
+		Storage:    storageHandler,
+		Profile:    profileHandler,
 	}
 
 	if cfg.Server.RateLimit.Enabled {
@@ -90,11 +115,18 @@ func InitializeApp(configPath string) (*server.App, error) {
 		handlerSet.RateLimiter = rateLimiter
 	}
 
-	healthChecker := server.NewHealthChecker(db, redisClient)
+	healthChecker := server.NewHealthChecker(dbPool, redisClient, counterRedis)
 	router := server.NewRouter(handlerSet, logger, jwtSvc, healthChecker, cfg)
 
-	backgroundRunners := make([]server.BackgroundRunner, 0, 4)
-	backgroundRunners = append(backgroundRunners, &hotKeyRunner{d: hotKeyDetector})
+	backgroundRunners := make([]server.BackgroundRunner, 0, 5)
+	backgroundRunners = append(backgroundRunners, discussionWorker)
+	backgroundRunners = append(backgroundRunners, &hotKeyRunner{d: hotKeyDetector}, counter.NewEngagementConsumer(cfg.Kafka.Brokers, counterSvc))
+	if videos != nil {
+		backgroundRunners = append(backgroundRunners, videos)
+	}
+	if searchWorker != nil {
+		backgroundRunners = append(backgroundRunners, searchWorker)
+	}
 
 	// outbox 表清理：标准部署下 Canal 只读 binlog、从不删行，
 	// 没有清理任务时该表只增不减（每次发帖/关注都插一行）。详见 outbox.Cleaner。
@@ -103,13 +135,29 @@ func InitializeApp(configPath string) (*server.App, error) {
 	}
 
 	if cfg.Canal.Enabled {
-		canalBridge := canal.NewBridge(&cfg.Canal, canalOutboxWriter, logger)
-		backgroundRunners = append(backgroundRunners, canalBridge, relationOutboxConsumer)
+		commentConsumer := outbox.NewConsumer(
+			messaging.NewKafkaReaderWithGroupFromLatest(&cfg.Kafka, outbox.CanalOutboxTopic, "comment-notifications"),
+			discussionWorker, logger,
+		)
+		commentConsumer.SetFailedMessageRecorder(outbox.NewDeadLetterRepository(db))
+		backgroundRunners = append(backgroundRunners, commentConsumer)
+		fanoutSvc, timeline, fanoutConsumer := initFanout(redisClient, relSvc, counterSvc, cfg, logger)
+		if fanoutConsumer != nil {
+			feedSvc.SetHomeTimeline(timeline)
+			relSvc.SetFanoutHooks(fanoutSvc)
+			fanoutConsumer.SetFailedMessageRecorder(outbox.NewDeadLetterRepository(db))
+			backgroundRunners = append(backgroundRunners, fanoutConsumer)
+		}
+		if !cfg.Canal.ExternalBridge {
+			writer := messaging.NewTopicWriter(&cfg.Kafka, outbox.CanalOutboxTopic, false)
+			backgroundRunners = append(backgroundRunners, canal.NewBridge(&cfg.Canal, writer, logger))
+		}
+		backgroundRunners = append(backgroundRunners, relationOutboxConsumer)
 		if searchOutboxConsumer != nil {
 			backgroundRunners = append(backgroundRunners, searchOutboxConsumer)
 		}
 	} else {
-		logger.Info("canal is disabled: outbox async sync pipeline will not start")
+		logger.Info("canal is disabled: Kafka outbox consumers will not start")
 	}
 
 	app := server.NewApp(router, cfg, logger, backgroundRunners...)
@@ -117,9 +165,12 @@ func InitializeApp(configPath string) (*server.App, error) {
 	// 因此状态来源在 App 构造完成后回注，让 /health/runners 能反映异步链路存活。
 	healthChecker.SetRunnerReporter(app)
 	app.AddCleanup(
-		func(context.Context) error { return canalOutboxWriter.Close() },
+		func(context.Context) error { return engagementWriter.Close() },
 		func(context.Context) error { return redisClient.Close() },
-		func(context.Context) error { return db.Close() },
+		func(context.Context) error { return dbPool.Close() },
 	)
+	if counterRedis != redisClient {
+		app.AddCleanup(func(context.Context) error { return counterRedis.Close() })
+	}
 	return app, nil
 }

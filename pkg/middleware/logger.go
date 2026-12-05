@@ -8,7 +8,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// LoggerMiddleware 返回一个基于 zap 的结构化日志 Gin 中间件。
+// LoggerMiddleware 在请求处理完成后记录结构化访问日志。
 func LoggerMiddleware(logger *zap.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 跳过健康检查和指标接口

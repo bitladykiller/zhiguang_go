@@ -18,7 +18,7 @@ func (s *CounterService) publishCounterEvent(ctx context.Context, event *Counter
 	}
 
 	if err := s.producer.Publish(ctx, event); err != nil {
-		recordCtx, cancel := context.WithTimeout(ctx, time.Second)
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if markErr := s.markDirty(recordCtx, event.EntityType, event.EntityID); markErr != nil {
 			s.logger.Warn("mark dirty after publish failed", zap.String("entityType", event.EntityType), zap.String("entityID", event.EntityID), zap.Error(markErr))
@@ -126,7 +126,8 @@ func (s *CounterService) nextMessageID() uint64 {
 	return s.messageIDGenerator.NextID()
 }
 
-// ReplayFailedMessages 补偿重放 pending 状态的失败消息。
+// ReplayFailedMessages 用位图重建待重试消息的计数快照。
+// 单条失败会更新记录状态，随后继续处理下一条。
 func (s *CounterService) ReplayFailedMessages(ctx context.Context, limit int) error {
 	if s == nil || s.failureRecorder == nil {
 		return nil

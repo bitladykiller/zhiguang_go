@@ -53,7 +53,11 @@ func main() {
 	}
 	cfg.ApplyDefaults()
 
-	rdb, err := database.NewRedisClient(&cfg.Redis, logger)
+	redisConfig := cfg.CounterRedis
+	if redisConfig == nil {
+		redisConfig = &cfg.Redis
+	}
+	rdb, err := database.NewRedisClient(redisConfig, logger)
 	if err != nil {
 		logger.Fatal("connect redis", zap.Error(err))
 	}

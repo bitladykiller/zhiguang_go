@@ -1,13 +1,15 @@
-import { ArrowRight, Bookmark, Clock, Eye, Heart, Pin } from "lucide-react";
+import { ArrowRight, Bookmark, Clock, Eye, Heart, Image, Pin } from "lucide-react";
 import { Link } from "react-router-dom";
 import SealMark from "@/components/decor/SealMark";
 import Tag from "@/components/ui/Tag";
+import { PostImage } from "@/components/PostImage";
 import type { Article } from "@/types/domain";
 import styles from "@/components/ArticleCard.module.css";
 
 type ArticleCardProps = {
   article: Article;
   featured?: boolean;
+  editable?: boolean;
 };
 
 const levelTone = (level: Article["level"]) => {
@@ -54,7 +56,7 @@ const Author = ({ article }: { article: Article }) => (
   </div>
 );
 
-const ArticleCard = ({ article, featured = false }: ArticleCardProps) => {
+const ArticleCard = ({ article, featured = false, editable = false }: ArticleCardProps) => {
   if (featured) {
     return (
       <article className={styles.featured}>
@@ -84,7 +86,7 @@ const ArticleCard = ({ article, featured = false }: ArticleCardProps) => {
           </Link>
         </div>
         <Link to={`/post/${article.id}`} className={styles.featuredMedia} aria-label={article.title} tabIndex={-1}>
-          <img src={article.cover} alt="" loading="lazy" />
+          <PostImage src={article.cover} authenticated={article.privateImages} loading="lazy" />
           <SealMark className={styles.mediaSeal} size="md" />
         </Link>
       </article>
@@ -94,7 +96,7 @@ const ArticleCard = ({ article, featured = false }: ArticleCardProps) => {
   return (
     <article className={styles.card}>
       <Link to={`/post/${article.id}`} className={styles.mediaLink} aria-label={article.title}>
-        <img src={article.cover} alt="" className={styles.cover} loading="lazy" />
+        <PostImage src={article.cover} authenticated={article.privateImages} className={styles.cover} loading="lazy" />
         {article.pinned ? (
           <span className={styles.pin}>
             <Pin size={13} />
@@ -114,6 +116,9 @@ const ArticleCard = ({ article, featured = false }: ArticleCardProps) => {
           {article.title}
         </Link>
         <p className={styles.summary}>{article.summary}</p>
+        {editable && <Link to={`/post/${article.id}?edit-images=1`} className={styles.editImages}>
+          <Image size={15} aria-hidden="true" /> 编辑图片
+        </Link>}
       </div>
 
       <footer className={styles.footer}>

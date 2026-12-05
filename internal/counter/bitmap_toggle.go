@@ -40,21 +40,18 @@ func (s *CounterService) toggle(ctx context.Context, userID uint64, entityType, 
 	bmKey := BitmapKey(metric, entityType, entityID, chunk)
 	zKey := likersZSetKey(metric, entityType, entityID)
 	now := time.Now().Unix()
-
-	keys := []string{bmKey, zKey}
-	if s.atomicInteractions {
-		keys = append(keys, interactionCountsKey(entityType, entityID))
+	if s.atomicCounts {
+		return s.toggleEngagement(ctx, entityType, entityID, metric, op, bmKey, zKey, offset, userID, now)
 	}
-	changed, err := s.redis.Eval(ctx, toggleLua, keys,
-		offset, op, strconv.FormatUint(userID, 10), now, metric,
+
+	changed, err := s.redis.Eval(ctx, toggleLua,
+		[]string{bmKey, zKey},
+		offset, op, strconv.FormatUint(userID, 10), now,
 	).Int()
 	if err != nil {
 		return false, fmt.Errorf("lua toggle: %w", err)
 	}
 
-	if s.atomicInteractions {
-		return changed == 1, nil
-	}
 	if changed == 1 {
 		delta := 1
 		if op == "remove" {

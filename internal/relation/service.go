@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/pkg/config"
 )
@@ -39,7 +39,7 @@ return 1
 
 // RelationService 实现带Redis 缓存的关注/取关能力。
 type RelationService struct {
-	db             *sqlx.DB
+	db             *gorm.DB
 	redis          *redis.Client
 	repo           Repo
 	idGen          IDGenerator
@@ -83,7 +83,7 @@ type IDGenerator interface {
 }
 
 // NewRelationService 创建一个带Redis 缓存的关系服务实例。
-func NewRelationService(db *sqlx.DB, rdb *redis.Client, idGen IDGenerator, logger *zap.Logger, cfg *config.RelationConfig, auditLog AuditLogger) *RelationService {
+func NewRelationService(db *gorm.DB, rdb *redis.Client, idGen IDGenerator, logger *zap.Logger, cfg *config.RelationConfig, auditLog AuditLogger) *RelationService {
 	if logger == nil {
 		logger = zap.L()
 	}

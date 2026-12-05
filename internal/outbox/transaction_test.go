@@ -7,8 +7,10 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/zhiguang/app/pkg/testutil"
+
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/jmoiron/sqlx"
+	"gorm.io/gorm"
 )
 
 func TestRunInTx_Success(t *testing.T) {
@@ -17,7 +19,7 @@ func TestRunInTx_Success(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	mock.ExpectExec(`INSERT INTO outbox \(id, aggregate_type, aggregate_id, type, payload\) VALUES \(\?, \?, \?, \?, \?\)`).
@@ -27,7 +29,7 @@ func TestRunInTx_Success(t *testing.T) {
 
 	payload, _ := json.Marshal(map[string]int{"id": 42})
 	aggID := uint64(42)
-	err = RunInTx(context.Background(), sqlxDB, func(tx *sqlx.Tx) error {
+	err = RunInTx(context.Background(), ormDB, func(tx *gorm.DB) error {
 		return nil
 	}, []OutboxEvent{
 		{ID: 1, AggregateType: "knowpost", AggregateID: &aggID, EventType: "KnowPostPublished", Payload: json.RawMessage(payload)},
@@ -47,13 +49,13 @@ func TestRunInTx_MutationsError(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	mock.ExpectRollback()
 
 	mutationErr := errors.New("mutation failed")
-	err = RunInTx(context.Background(), sqlxDB, func(tx *sqlx.Tx) error {
+	err = RunInTx(context.Background(), ormDB, func(tx *gorm.DB) error {
 		return mutationErr
 	}, nil)
 	if err == nil {
@@ -71,13 +73,13 @@ func TestRunInTx_MarshalError(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	mock.ExpectRollback()
 
 	// channel cannot be marshalled to JSON -> marshal error
-	err = RunInTx(context.Background(), sqlxDB, func(tx *sqlx.Tx) error {
+	err = RunInTx(context.Background(), ormDB, func(tx *gorm.DB) error {
 		return nil
 	}, []OutboxEvent{
 		{ID: 1, EventType: "BadPayload", Payload: json.RawMessage("bad")},
@@ -97,11 +99,11 @@ func TestRunInTx_DBErrorOnBegin(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin().WillReturnError(errors.New("connection lost"))
 
-	err = RunInTx(context.Background(), sqlxDB, nil, nil)
+	err = RunInTx(context.Background(), ormDB, nil, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -117,7 +119,7 @@ func TestRunInTx_DBErrorOnInsert(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	mock.ExpectExec(`INSERT INTO outbox`).
@@ -125,7 +127,7 @@ func TestRunInTx_DBErrorOnInsert(t *testing.T) {
 		WillReturnError(errors.New("duplicate entry"))
 	mock.ExpectRollback()
 
-	err = RunInTx(context.Background(), sqlxDB, func(tx *sqlx.Tx) error {
+	err = RunInTx(context.Background(), ormDB, func(tx *gorm.DB) error {
 		return nil
 	}, []OutboxEvent{
 		{ID: 1, AggregateType: "", AggregateID: nil, EventType: "Test", Payload: json.RawMessage(`"ok"`)},
@@ -145,12 +147,12 @@ func TestRunInTx_DBErrorOnCommit(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
 
-	err = RunInTx(context.Background(), sqlxDB, func(tx *sqlx.Tx) error {
+	err = RunInTx(context.Background(), ormDB, func(tx *gorm.DB) error {
 		return nil
 	}, nil)
 	if err == nil {
@@ -168,7 +170,7 @@ func TestRunInTx_NilAggregateID(t *testing.T) {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	mock.ExpectExec(`INSERT INTO outbox`).
@@ -176,7 +178,7 @@ func TestRunInTx_NilAggregateID(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 
-	err = RunInTx(context.Background(), sqlxDB, func(tx *sqlx.Tx) error {
+	err = RunInTx(context.Background(), ormDB, func(tx *gorm.DB) error {
 		return nil
 	}, []OutboxEvent{
 		{ID: 1, AggregateType: "following", AggregateID: nil, EventType: "FollowCreated", Payload: json.RawMessage("{}")},

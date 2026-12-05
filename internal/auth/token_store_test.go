@@ -81,24 +81,3 @@ func TestRevokeToken(t *testing.T) {
 		t.Fatal("token should be revoked")
 	}
 }
-
-func TestRevokeAll(t *testing.T) {
-	mr, store := newTestRedisTokenStore(t)
-	ctx := context.Background()
-
-	mr.Set("rt:1:t1", "1")
-	mr.Set("rt:1:t2", "1")
-	mr.Set("rt:1:t3", "1")
-	mr.Set("rt:2:other", "1")
-
-	err := store.RevokeAll(ctx, 1)
-	if err != nil {
-		t.Fatalf("revoke all: %v", err)
-	}
-	if mr.Exists("rt:1:t1") || mr.Exists("rt:1:t2") || mr.Exists("rt:1:t3") {
-		t.Fatal("all user 1 tokens should be revoked")
-	}
-	if !mr.Exists("rt:2:other") {
-		t.Fatal("other user's token should not be affected")
-	}
-}

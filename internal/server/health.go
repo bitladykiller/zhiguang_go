@@ -1,11 +1,11 @@
 package server
 
 import (
+	"database/sql"
 	"net/http"
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -25,14 +25,19 @@ import (
 //	binlog 投影停止、ES 与关系数据慢慢变陈旧，外部完全看不见。
 //	因此把后台链路状态放在独立端点上：供监控告警使用，不参与流量路由决策。
 type HealthChecker struct {
-	db          *sqlx.DB
-	redisClient *redis.Client
+	db           *sql.DB
+	redisClient  *redis.Client
+	counterRedis *redis.Client
 	// runners 上报后台任务存活状态；为空表示未注入（该端点返回空列表）。
 	runners atomic.Pointer[RunnerReporter]
 }
 
-func NewHealthChecker(db *sqlx.DB, redisClient *redis.Client) *HealthChecker {
-	return &HealthChecker{db: db, redisClient: redisClient}
+func NewHealthChecker(db *sql.DB, redisClient *redis.Client, counterRedis ...*redis.Client) *HealthChecker {
+	checker := &HealthChecker{db: db, redisClient: redisClient}
+	if len(counterRedis) > 0 && counterRedis[0] != redisClient {
+		checker.counterRedis = counterRedis[0]
+	}
+	return checker
 }
 
 // SetRunnerReporter 注入后台任务状态来源。
@@ -93,6 +98,11 @@ func (h *HealthChecker) checkSyncDeps(c *gin.Context) (int, string) {
 	if h.redisClient != nil {
 		if err := h.redisClient.Ping(c.Request.Context()).Err(); err != nil {
 			return http.StatusServiceUnavailable, "redis ping failed"
+		}
+	}
+	if h.counterRedis != nil {
+		if err := h.counterRedis.Ping(c.Request.Context()).Err(); err != nil {
+			return http.StatusServiceUnavailable, "counter redis ping failed"
 		}
 	}
 	return http.StatusOK, ""

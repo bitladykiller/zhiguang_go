@@ -118,8 +118,11 @@ func (s *CounterService) GetLikers(ctx context.Context, entityType string, entit
 	}
 
 	prefix := prefixLike
-	if metric == metricFavorite {
+	if metric == metricFavorite || metric == prefixFav {
 		prefix = prefixFav
+	}
+	if s.engagementDB != nil {
+		return s.durableLikers(ctx, EngagementTarget{entityType, strconv.FormatUint(entityID, 10), prefix}, cur, limit)
 	}
 
 	// 位图路径的游标只能续位图路径
@@ -157,7 +160,9 @@ func clampLikersLimit(limit int) int {
 	return limit
 }
 
-// readLikersByTime 从时间序 ZSet 读一页。返回 items==nil 表示索引不存在（调用方回退）。
+// readLikersByTime 读取时间索引的一页。返回 nil 列表表示索引缺失。
+// 游标仍在索引中时按排名续页，避免大量同分成员截断深页。
+// 游标已删除时按时间和成员过滤上一页已读项。
 func (s *CounterService) readLikersByTime(ctx context.Context, zkey string, cur likersCursor, limit int) ([]LikerItem, bool, error) {
 	if cur.byTime {
 		if items, hasMore, handled, err := s.readLikersByRank(ctx, zkey, cur, limit); handled {
@@ -478,7 +483,8 @@ func packLikerPage(zs []redis.Z, limit int) ([]LikerItem, bool, error) {
 	return items, hasMore, nil
 }
 
-// RebuildLikersTimeIndex 从位图离线重建某实体某指标的时间序索引。
+// RebuildLikersTimeIndex 从旧位图补建时间索引，未知时间记为 0。
+// ZADD NX 保留并发点赞写入的真实时间。返回新增成员数。
 func (s *CounterService) RebuildLikersTimeIndex(ctx context.Context, entityType string, entityID uint64, metric string) (int64, error) {
 	prefix := prefixLike
 	if metric == metricFavorite || metric == prefixFav {

@@ -4,9 +4,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/internal/counter"
@@ -17,7 +17,7 @@ import (
 
 // initKnowPost 创建知文模块的完整服务栈。
 func initKnowPost(
-	db *sqlx.DB,
+	db *gorm.DB,
 	redisClient *redis.Client,
 	hotKeyDetector *cache.HotKeyDetector,
 	cfg *config.Config,
@@ -29,9 +29,9 @@ func initKnowPost(
 	repo := knowpost.NewKnowPostRepository(db)
 	bloom := knowpost.NewDetailBloom(redisClient, &cfg.KnowPost, logger)
 
-	feedSvc := knowpost.NewKnowPostFeedService(repo, redisClient, hotKeyDetector, counterSvc, logger, &cfg.KnowPost.FeedCache)
+	feedSvc := knowpost.NewKnowPostFeedService(repo, redisClient, counterSvc, logger, &cfg.KnowPost.FeedCache)
 	detailSvc := knowpost.NewKnowPostDetailService(repo, redisClient, hotKeyDetector, bloom, counterSvc, logger, &cfg.KnowPost)
-	kpSvc := knowpost.NewKnowPostService(db, idGen, redisClient, bloom, &cfg.OSS, feedSvc, logger, nil, &cfg.KnowPost)
+	kpSvc := knowpost.NewKnowPostService(db, idGen, redisClient, bloom, feedSvc, logger, nil, &cfg.KnowPost)
 	kpHandler := knowpost.NewKnowPostHandler(kpSvc, detailSvc, feedSvc)
 
 	// 异步预热详情 Bloom：与空值缓存叠加，冷启动期间 fail-open 不误拦。

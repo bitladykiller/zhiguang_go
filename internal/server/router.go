@@ -16,16 +16,16 @@ import (
 //
 // 每个处理器字段的类型都是 RouteRegistrar 接口，而不是具体的 handler 类型。
 // 这样设计的原因：
-//   - 处理器在配置不完整时可能为 nil（如 Search 或 LLM）时，
+//   - 处理器在配置不完整时可能为 nil，
 //     不会因为 nil 接口调用而 panic。
 //   - 装配阶段只需在 RegisterRoutes 调用前做 nil 检查即可。
 type HandlerSet struct {
 	Auth        RouteRegistrar
 	KnowPost    RouteRegistrar
+	Discussion  RouteRegistrar
 	Counter     RouteRegistrar
 	Relation    RouteRegistrar
 	Search      RouteRegistrar
-	LLM         RouteRegistrar
 	Storage     RouteRegistrar
 	Profile     RouteRegistrar
 	RateLimiter *middleware.RateLimiter
@@ -129,6 +129,9 @@ func registerAPIRoutes(r *gin.Engine, handlers *HandlerSet) {
 		if handlers.KnowPost != nil {
 			handlers.KnowPost.RegisterRoutes(v1)
 		}
+		if handlers.Discussion != nil {
+			handlers.Discussion.RegisterRoutes(v1)
+		}
 		if handlers.Counter != nil {
 			handlers.Counter.RegisterRoutes(v1)
 		}
@@ -137,9 +140,6 @@ func registerAPIRoutes(r *gin.Engine, handlers *HandlerSet) {
 		}
 		if handlers.Search != nil {
 			handlers.Search.RegisterRoutes(v1)
-		}
-		if handlers.LLM != nil {
-			handlers.LLM.RegisterRoutes(v1)
 		}
 		if handlers.Storage != nil {
 			handlers.Storage.RegisterRoutes(v1)

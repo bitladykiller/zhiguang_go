@@ -118,39 +118,46 @@ export const mockArticles: Article[] = [
 
 type FeedResponse = {
   items?: unknown[];
+  next_cursor?: string;
 };
 
-const normalizeArticle = (item: any): Article => ({
+const normalizeArticle = (item: any, privateImages = false): Article => ({
   id: String(item.id ?? crypto.randomUUID()),
   title: String(item.title ?? "未命名知文"),
   summary: String(item.description ?? item.summary ?? ""),
-  content: String(item.content ?? item.description ?? ""),
-  cover: String(item.coverImage ?? item.cover ?? "/covers/design-lab.png"),
+  content: String(item.body ?? item.content ?? item.description ?? ""),
+  legacyContentURL: item.body == null && typeof item.content_url === "string" && /^https?:\/\//i.test(item.content_url)
+    ? item.content_url
+    : undefined,
+  cover: String(item.cover_image ?? (Array.isArray(item.images) ? item.images[0] : undefined) ?? item.coverImage ?? item.cover ?? "/covers/design-lab.png"),
+  images: Array.isArray(item.images) ? item.images.filter((image: unknown) => typeof image === "string" && image !== "") : [],
+  canEditImages: item.can_edit_images === true,
+  privateImages: privateImages || (typeof item.visible === "string" && item.visible !== "public"),
   tags: Array.isArray(item.tags) ? item.tags.map(String) : [],
   author: {
-    id: String(item.authorId ?? "remote"),
-    name: String(item.authorNickname ?? item.author?.name ?? "知光作者"),
+    id: String(item.author_id ?? item.authorId ?? "remote"),
+    name: String(item.author_nickname ?? item.authorNickname ?? item.author?.name ?? "知光作者"),
     title: String(item.authorTitle ?? "创作者"),
-    avatar: item.authorAvatar,
+    avatar: item.author_avatar ?? item.authorAvatar,
     skills: []
   },
-  likes: Number(item.likeCount ?? item.likes ?? 0),
-  favorites: Number(item.favoriteCount ?? item.favorites ?? 0),
+  likes: Number(item.like_count ?? item.likeCount ?? item.likes ?? 0),
+  favorites: Number(item.favorite_count ?? item.favoriteCount ?? item.favorites ?? 0),
+  liked: item.liked === true,
+  faved: item.faved === true,
   reads: Number(item.reads ?? item.viewCount ?? 0),
   minutes: Number(item.minutes ?? 6),
   level: item.level ?? "实战",
-  publishedAt: String(item.publishedAt ?? item.createdAt ?? ""),
-  pinned: Boolean(item.isTop ?? item.pinned)
+  publishedAt: String(item.publish_time ?? item.publishedAt ?? item.createdAt ?? ""),
+  pinned: Boolean(item.is_top ?? item.isTop ?? item.pinned)
 });
 
 export const contentService = {
-  async feed(): Promise<Article[]> {
-    try {
-      const resp = await requestJson<FeedResponse>("/api/v1/knowposts/feed?page=1&size=20");
-      return (resp.items ?? []).map(normalizeArticle);
-    } catch {
-      return mockArticles;
-    }
+  async feed(kind: "public" | "mine", cursor: string | undefined, signal: AbortSignal) {
+    const params = new URLSearchParams({ size: "20" });
+    if (cursor) params.set("cursor", cursor);
+    const resp = await requestJson<FeedResponse>(`/api/v1/knowposts/feed/${kind}?${params}`, { signal });
+    return { items: (resp.items ?? []).map((item) => normalizeArticle(item, kind === "mine")), nextCursor: resp.next_cursor };
   },
 
   async search(keyword: string): Promise<Article[]> {
@@ -158,7 +165,7 @@ export const contentService = {
     if (!q) return [];
     try {
       const resp = await requestJson<FeedResponse>(`/api/v1/search?q=${encodeURIComponent(q)}&size=20`);
-      return (resp.items ?? []).map(normalizeArticle);
+      return (resp.items ?? []).map((item) => normalizeArticle(item));
     } catch {
       return mockArticles.filter((item) =>
         [item.title, item.summary, item.tags.join(" ")].join(" ").toLowerCase().includes(q)
@@ -175,21 +182,44 @@ export const contentService = {
     }
   },
 
-  async publish(draft: PublishDraft): Promise<Article> {
-    return {
-      id: `local-${Date.now()}`,
-      title: draft.title,
-      summary: draft.summary,
-      content: draft.content,
-      cover: "/covers/design-lab.png",
-      tags: draft.tags,
-      author: authors[0],
-      likes: 0,
-      favorites: 0,
-      reads: 0,
-      minutes: Math.max(3, Math.ceil(draft.content.length / 320)),
-      level: "实战",
-      publishedAt: new Date().toISOString().slice(0, 10)
-    };
+  async publish(id: string, draft: PublishDraft): Promise<void> {
+    const post = `/api/v1/knowposts/${encodeURIComponent(id)}`;
+    await requestJson(`${post}/metadata`, {
+      method: "PUT",
+      body: JSON.stringify({ title: draft.title, description: draft.summary, tags: draft.tags, visible: draft.visibility, img_urls: draft.images })
+    });
+    await requestJson(`${post}/content`, { method: "PUT", body: JSON.stringify({ body: draft.content }) });
+    await requestJson(`${post}/publish`, { method: "POST" });
+  },
+
+  async uploadImage(id: string, file: File): Promise<string> {
+    const { url } = await requestJson<{ url: string }>(`/api/v1/knowposts/${encodeURIComponent(id)}/images`, {
+      method: "POST",
+      body: file
+    });
+    return url;
+  },
+
+  async uploadImages(id: string, selection: (string | File)[]): Promise<string[]> {
+    const images: string[] = [];
+    for (const image of selection) {
+      images.push(typeof image === "string" ? image : await this.uploadImage(id, image));
+    }
+    return images;
+  },
+
+  async saveImages(id: string, images: string[]): Promise<void> {
+    await requestJson(`/api/v1/knowposts/${encodeURIComponent(id)}/metadata`, {
+      method: "PUT",
+      body: JSON.stringify({ img_urls: images })
+    });
+  },
+
+  async createDraft(idempotencyKey: string): Promise<string> {
+    const { id } = await requestJson<{ id: string }>("/api/v1/knowposts/draft", {
+      method: "POST",
+      headers: { "X-Idempotency-Key": idempotencyKey }
+    });
+    return id;
   }
 };

@@ -3,49 +3,50 @@ package main
 import (
 	"context"
 	"flag"
-	"os"
+	"log"
 	"os/signal"
 	"syscall"
 
 	"go.uber.org/zap"
 
+	"github.com/zhiguang/app/internal/counter"
 	"github.com/zhiguang/app/internal/database"
 	"github.com/zhiguang/app/internal/search"
 	"github.com/zhiguang/app/pkg/config"
 )
 
 func main() {
-	path := flag.String("config", "config/config.yaml", "application config")
-	index := flag.String("index", "", "target Elasticsearch index")
-	batch := flag.Int("batch", 250, "MySQL page size")
+	path := flag.String("config", "config/config.yaml", "configuration file")
 	flag.Parse()
+	if err := run(*path); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	logger := zap.NewExample()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	cfg, err := config.LoadConfig(*path)
+func run(path string) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	cfg, err := config.LoadConfig(path)
 	if err != nil {
-		logger.Fatal("load config", zap.Error(err))
+		return err
 	}
 	cfg.ApplyDefaults()
-	if *index == "" || *index == cfg.Elasticsearch.IndexName {
-		logger.Fatal("specify a separate target index with -index")
-	}
-	db, err := database.NewDB(&cfg.Database, logger)
+	logger := zap.NewNop()
+	db, pool, err := database.NewDB(&cfg.Database, logger)
 	if err != nil {
-		logger.Fatal("connect to MySQL", zap.Error(err))
+		return err
 	}
-	defer db.Close()
-
-	service, err := search.NewSearchService(ctx, search.ESConfig{
-		URIs: cfg.Elasticsearch.URIs, IndexName: *index, MaxRetries: cfg.Elasticsearch.MaxRetries,
+	defer pool.Close()
+	svc, err := search.NewSearchService(search.ESConfig{
+		URIs: cfg.Elasticsearch.URIs, IndexName: cfg.Elasticsearch.IndexName, MaxRetries: cfg.Elasticsearch.MaxRetries,
 	}, nil, logger)
 	if err != nil {
-		logger.Fatal("connect to search index", zap.Error(err))
+		return err
 	}
-	if err := search.NewKnowPostProjector(db, service, nil, logger).Rebuild(ctx, *batch); err != nil {
-		logger.Fatal("rebuild search index", zap.Error(err))
+	projector := search.NewKnowPostProjector(db, svc, counter.NewDurableCounterService(db, nil, &cfg.Counter, logger), logger)
+	total, err := projector.RebuildSearchIndex(ctx)
+	if err == nil {
+		log.Printf("rebuilt search index from %d knowposts", total)
 	}
-	logger.Info("search rebuild complete", zap.String("index", *index))
+	return err
 }

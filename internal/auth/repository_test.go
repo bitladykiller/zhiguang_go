@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"testing"
 
+	"github.com/zhiguang/app/pkg/testutil"
+
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
 )
 
@@ -17,8 +18,8 @@ func TestNewAuthRepository(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 		if repo == nil {
 			t.Fatal("repo is nil")
 		}
@@ -31,13 +32,13 @@ func TestWithDB(t *testing.T) {
 		t.Fatalf("sqlmock: %v", err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "mysql")
-	repo := NewAuthRepository(sqlxDB, zap.NewNop())
-	newRepo := repo.WithDB(sqlxDB)
+	ormDB := testutil.GormDB(t, db)
+	repo := NewAuthRepository(ormDB, zap.NewNop())
+	newRepo := repo.WithDB(ormDB)
 	if newRepo == repo {
 		t.Fatal("expected new instance")
 	}
-	if newRepo.db != sqlxDB {
+	if newRepo.db != ormDB {
 		t.Fatal("db not set correctly")
 	}
 }
@@ -49,8 +50,8 @@ func TestIdentifierExists(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 
 		mock.ExpectQuery("SELECT COUNT\\(1\\) FROM users WHERE phone = \\?").
 			WithArgs("13800138000").
@@ -71,8 +72,8 @@ func TestIdentifierExists(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 
 		mock.ExpectQuery("SELECT COUNT\\(1\\) FROM users WHERE email = \\?").
 			WithArgs("test@example.com").
@@ -93,8 +94,8 @@ func TestIdentifierExists(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 
 		mock.ExpectQuery("SELECT COUNT\\(1\\) FROM users WHERE phone = \\?").
 			WithArgs("13800138001").
@@ -115,8 +116,8 @@ func TestIdentifierExists(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 
 		exists := repo.IdentifierExists(context.Background(), "UNKNOWN", "test")
 		if exists {
@@ -130,8 +131,8 @@ func TestIdentifierExists(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 
 		mock.ExpectQuery("SELECT COUNT\\(1\\) FROM users WHERE phone = \\?").
 			WithArgs("13800138002").
@@ -154,8 +155,8 @@ func TestRecordLoginLog(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 
 		uid := uint64(1)
 		ip := "127.0.0.1"
@@ -169,7 +170,7 @@ func TestRecordLoginLog(t *testing.T) {
 			Status:     LoginStatusSuccess,
 		}
 
-		mock.ExpectExec("INSERT INTO login_logs").
+		mock.ExpectExec("INSERT INTO `login_logs`").
 			WillReturnResult(sqlmock.NewResult(1, 1))
 
 		repo.RecordLoginLog(context.Background(), log)
@@ -184,8 +185,8 @@ func TestRecordLoginLog(t *testing.T) {
 			t.Fatalf("sqlmock: %v", err)
 		}
 		defer db.Close()
-		sqlxDB := sqlx.NewDb(db, "mysql")
-		repo := NewAuthRepository(sqlxDB, zap.NewNop())
+		ormDB := testutil.GormDB(t, db)
+		repo := NewAuthRepository(ormDB, zap.NewNop())
 
 		uid := uint64(1)
 		log := &LoginLog{
@@ -195,7 +196,7 @@ func TestRecordLoginLog(t *testing.T) {
 			Status:     LoginStatusSuccess,
 		}
 
-		mock.ExpectExec("INSERT INTO login_logs").
+		mock.ExpectExec("INSERT INTO `login_logs`").
 			WillReturnError(sql.ErrConnDone)
 
 		repo.RecordLoginLog(context.Background(), log)

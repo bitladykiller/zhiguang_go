@@ -1,4 +1,5 @@
 -- MySQL 8.0 schema for ZhiGuang
+-- Legacy reference. Initialize databases through db/migrations and make db-init.
 -- Go 重构版保持不变，完全兼容原 Java 版数据库结构
 
 CREATE TABLE IF NOT EXISTS users (
@@ -62,8 +63,19 @@ CREATE TABLE IF NOT EXISTS know_posts (
     KEY ix_know_posts_tag_ct (tag_id, create_time),
     KEY ix_know_posts_top_ct (is_top, create_time),
     KEY ix_know_posts_creator_status_pub (creator_id, status, publish_time),
+    KEY ix_know_posts_public_feed (status, visible, publish_time DESC, id DESC),
+    KEY ix_know_posts_mine_feed (creator_id, status, is_top DESC, create_time DESC, id DESC),
+    KEY ix_know_posts_home_feed (creator_id, status, publish_time DESC, id DESC, visible),
+    KEY ix_know_posts_recent_feed (status, publish_time DESC, id DESC, visible, creator_id),
     CONSTRAINT fk_know_posts_creator FOREIGN KEY (creator_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS know_post_contents (
+    post_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    body MEDIUMTEXT NOT NULL,
+    updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    CONSTRAINT fk_know_post_contents_post FOREIGN KEY (post_id) REFERENCES know_posts(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS outbox (
     id BIGINT UNSIGNED NOT NULL,
@@ -76,6 +88,31 @@ CREATE TABLE IF NOT EXISTS outbox (
     KEY ix_outbox_agg (aggregate_type, aggregate_id),
     KEY ix_outbox_ct (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS know_post_search_jobs (
+    post_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    version BIGINT NOT NULL,
+    next_attempt_at DATETIME(6) NULL,
+    KEY ix_know_post_search_due (next_attempt_at, post_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS know_post_search_rebuild (
+    id TINYINT NOT NULL PRIMARY KEY,
+    target_index VARCHAR(255) NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS outbox_dead_letters (
+    consumer_group VARBINARY(255) NOT NULL,
+    topic VARBINARY(255) NOT NULL,
+    partition_id INT NOT NULL,
+    message_offset BIGINT NOT NULL,
+    message_key LONGBLOB NOT NULL,
+    payload LONGBLOB NOT NULL,
+    error_message TEXT NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    replayed_at DATETIME(3) NULL,
+    PRIMARY KEY (consumer_group, topic, partition_id, message_offset)
+) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS counter_failed_messages (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
