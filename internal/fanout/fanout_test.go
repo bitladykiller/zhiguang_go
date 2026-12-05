@@ -397,8 +397,7 @@ func TestHomeTimeline_DepthLimit(t *testing.T) {
 	}
 }
 
-// TestHomeTimeline_PullFailureDegradesGracefully 验证拉路失败时仍返回推路结果。
-func TestHomeTimeline_PullFailureDegradesGracefully(t *testing.T) {
+func TestHomeTimeline_PullFailureRejectsPartialPage(t *testing.T) {
 	srv, rdb := newTestRedis(t)
 	cfg := testConfig()
 	svc := NewService(rdb, &stubFollowers{}, &stubFollowerCount{known: false}, zap.NewNop(), cfg)
@@ -409,11 +408,8 @@ func TestHomeTimeline_PullFailureDegradesGracefully(t *testing.T) {
 	// 关注列表查询失败 → 拉路整体失败
 	rd := NewTimelineReader(rdb, &stubFollowing{err: errors.New("relation down")}, svc.Celebrities(), zap.NewNop(), cfg)
 	entries, _, _, err := rd.HomeTimeline(context.Background(), reader, "", 10)
-	if err != nil {
-		t.Fatalf("pull failure must not fail the whole timeline: %v", err)
-	}
-	if len(entries) != 1 || entries[0].PostID != 1 {
-		t.Errorf("got %+v, want the pushed entry to still be served", entries)
+	if err == nil || len(entries) != 0 {
+		t.Fatalf("expected a fallback signal without partial entries, got %+v, %v", entries, err)
 	}
 }
 

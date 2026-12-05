@@ -43,13 +43,14 @@ services:
   mysql-replica-1:
     <<: *mysql-replica
     environment:
+      MYSQL_REPLICA_SOURCE_HOST: ${MYSQL_REPLICA_1_SOURCE_HOST:-mysql}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env.local}
       MYSQL_USER: zhiguang
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env.local}
       MYSQL_DATABASE: zhiguang
-    command: ["--server-id=2", "--read-only=ON", "--relay-log=relay-bin", "--replica-parallel-workers=1", "--replicate-wild-do-table=zhiguang.%", "--binlog-expire-logs-seconds=604800"]
+    command: ["--server-id=2", "--read-only=ON", "--event-scheduler=OFF", "--relay-log=relay-bin", "--replica-parallel-workers=1", "--binlog-expire-logs-seconds=604800"]
     volumes:
-      - mysql_replica_1:/var/lib/mysql
+      - mysql_instance_replica_1:/var/lib/mysql
       - ./docker/mysql/start-replica.sh:/opt/zhiguang/start-replica.sh:ro
       - ./docker/mysql/init-replica.sh:/opt/zhiguang/init-replica.sh:ro
       - ./docker/mysql/check-replica.sh:/opt/zhiguang/check-replica.sh:ro
@@ -57,13 +58,14 @@ services:
   mysql-replica-2:
     <<: *mysql-replica
     environment:
+      MYSQL_REPLICA_SOURCE_HOST: ${MYSQL_REPLICA_2_SOURCE_HOST:-mysql}
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD must be set in .env.local}
       MYSQL_USER: zhiguang
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in .env.local}
       MYSQL_DATABASE: zhiguang
-    command: ["--server-id=3", "--read-only=ON", "--relay-log=relay-bin", "--replica-parallel-workers=1", "--replicate-wild-do-table=zhiguang.%", "--binlog-expire-logs-seconds=604800"]
+    command: ["--server-id=3", "--read-only=ON", "--event-scheduler=OFF", "--relay-log=relay-bin", "--replica-parallel-workers=1", "--binlog-expire-logs-seconds=604800"]
     volumes:
-      - mysql_replica_2:/var/lib/mysql
+      - mysql_instance_replica_2:/var/lib/mysql
       - ./docker/mysql/start-replica.sh:/opt/zhiguang/start-replica.sh:ro
       - ./docker/mysql/init-replica.sh:/opt/zhiguang/init-replica.sh:ro
       - ./docker/mysql/check-replica.sh:/opt/zhiguang/check-replica.sh:ro
@@ -112,7 +114,7 @@ services:
     networks: [backend]
 
 volumes:
-  mysql_replica_1:
-  mysql_replica_2:
+  mysql_instance_replica_1:
+  mysql_instance_replica_2:
   es_node_2:
   es_node_3:

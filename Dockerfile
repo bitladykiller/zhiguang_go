@@ -28,6 +28,7 @@ COPY . .
 RUN go build -ldflags="-s -w" -o /build/server ./cmd/server
 RUN go build -ldflags="-s -w" -o /build/replay-outbox ./cmd/replay-outbox
 RUN go build -ldflags="-s -w" -o /build/rebuild-search ./cmd/rebuild-search
+RUN go build -ldflags="-s -w" -o /build/replay-engagement ./cmd/replay-engagement
 RUN go build -ldflags="-s -w" -o /build/canal-bridge ./cmd/canal-bridge
 
 # Stage 2 — 运行
@@ -45,6 +46,7 @@ WORKDIR /app
 COPY --from=builder /build/server .
 COPY --from=builder /build/replay-outbox .
 COPY --from=builder /build/rebuild-search .
+COPY --from=builder /build/replay-engagement .
 COPY --from=builder /build/canal-bridge .
 COPY config/ ./config/
 # 应用启动时执行文件迁移；运行镜像必须携带迁移文件，不能只在构建阶段存在。

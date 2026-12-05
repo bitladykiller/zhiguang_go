@@ -136,7 +136,7 @@ func InitializeApp(configPath string) (*server.App, error) {
 
 	if cfg.Canal.Enabled {
 		commentConsumer := outbox.NewConsumer(
-			messaging.NewKafkaReaderWithGroupFromLatest(&cfg.Kafka, outbox.CanalOutboxTopic, "comment-notifications"),
+			messaging.GroupReaderConfig(&cfg.Kafka, outbox.CanalOutboxTopic, "comment-notifications", kafka.LastOffset),
 			discussionWorker, logger,
 		)
 		commentConsumer.SetFailedMessageRecorder(outbox.NewDeadLetterRepository(db))

@@ -31,6 +31,9 @@ func run(path string) error {
 		return err
 	}
 	cfg.ApplyDefaults()
+	if cfg.Database.MaxOpenConns == 1 {
+		cfg.Database.MaxOpenConns = 2
+	}
 	logger := zap.NewNop()
 	db, pool, err := database.NewDB(&cfg.Database, logger)
 	if err != nil {

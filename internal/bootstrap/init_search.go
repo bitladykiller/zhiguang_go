@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
 
@@ -35,11 +36,12 @@ func initSearch(
 		if err != nil {
 			logger.Warn("初始化搜索客户端失败", zap.Error(err))
 		} else {
+			searchSvc.SetPublicPostLookup(search.NewPublicPostLookup(db))
 			searchHandler = search.NewSearchHandler(searchSvc)
 			searchWorker = search.NewIndexWorker(db, search.NewKnowPostProjector(db, searchSvc, counterSvc, logger), logger)
 			if cfg.Canal.Enabled {
 				searchOutboxConsumer = outbox.NewConsumer(
-					messaging.NewKafkaReaderWithGroup(&cfg.Kafka, outbox.CanalOutboxTopic, outbox.SearchOutboxConsumerGroup),
+					messaging.GroupReaderConfig(&cfg.Kafka, outbox.CanalOutboxTopic, outbox.SearchOutboxConsumerGroup, kafka.FirstOffset),
 					&search.SearchRowHandler{Wake: searchWorker.Wake},
 					logger,
 				)
@@ -52,7 +54,7 @@ func initSearch(
 	relationEventProcessor := relation.NewCounterProjection(db, redisClient)
 	relationRowHandler := &relation.RelationRowHandler{Processor: relationEventProcessor}
 	relationOutboxConsumer := outbox.NewConsumer(
-		messaging.NewKafkaReaderWithGroup(&cfg.Kafka, outbox.CanalOutboxTopic, outbox.RelationOutboxConsumerGroup),
+		messaging.GroupReaderConfig(&cfg.Kafka, outbox.CanalOutboxTopic, outbox.RelationOutboxConsumerGroup, kafka.FirstOffset),
 		relationRowHandler,
 		logger,
 	)

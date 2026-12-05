@@ -256,18 +256,49 @@ func (r *KnowPostRepository) ListFeedPublic(ctx context.Context, window feedWind
 	return r.listFeedPage(ctx, where, "publish_time DESC, id DESC", "p.publish_time DESC, p.id DESC", args, window)
 }
 
-func (r *KnowPostRepository) ListHomeFeedCandidates(ctx context.Context, userID uint64, ids []uint64) ([]KnowPostFeedRow, error) {
+func (r *KnowPostRepository) ListHomeFeedCandidates(ctx context.Context, userID uint64, ids []uint64, before int64, beforeID uint64) ([]KnowPostFeedRow, error) {
 	var rows []KnowPostFeedRow
-	err := r.db.WithContext(ctx).Raw(`
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		query := `
 SELECT p.id, p.title, p.description, p.img_urls, p.tags, UNIX_TIMESTAMP(p.publish_time) AS published_unix,
        u.avatar AS author_avatar, u.nickname AS author_nickname, u.tags_json AS author_tag_json
 FROM know_posts p
 JOIN following f ON f.from_user_id = ? AND f.to_user_id = p.creator_id AND f.rel_status = 1
 JOIN users u ON u.id = p.creator_id
-WHERE p.id IN ? AND p.status = ? AND p.visible IN (?, ?) AND p.publish_time IS NOT NULL
-ORDER BY p.publish_time DESC, p.id DESC`, userID, ids, KnowPostStatusPublished,
-		KnowPostVisibilityPublic, KnowPostVisibilityFollowers).Scan(&rows).Error
+WHERE p.id IN ? AND p.status = ? AND p.visible IN (?, ?) AND p.publish_time IS NOT NULL`
+		args := []any{userID, ids, KnowPostStatusPublished, KnowPostVisibilityPublic, KnowPostVisibilityFollowers}
+		query, args = homeFeedBefore(query, args, before, beforeID)
+		if err := tx.Raw(query+" ORDER BY p.publish_time DESC, p.id DESC", args...).Scan(&rows).Error; err != nil || len(rows) < len(ids) || len(rows) == 0 {
+			return err
+		}
+		last := rows[len(rows)-1]
+		query = `
+SELECT EXISTS(
+    SELECT 1 FROM following f JOIN know_posts p ON p.creator_id = f.to_user_id
+    WHERE f.from_user_id = ? AND f.rel_status = 1 AND p.status = ? AND p.visible IN (?, ?)
+    AND (p.publish_time > FROM_UNIXTIME(?) OR (p.publish_time = FROM_UNIXTIME(?) AND p.id > ?))
+    AND p.id NOT IN ?`
+		args = []any{userID, KnowPostStatusPublished, KnowPostVisibilityPublic, KnowPostVisibilityFollowers,
+			*last.PublishedUnix, *last.PublishedUnix, last.ID, ids}
+		query, args = homeFeedBefore(query, args, before, beforeID)
+		var missing bool
+		if err := tx.Raw(query+")", args...).Row().Scan(&missing); err != nil {
+			return err
+		}
+		if missing {
+			rows = nil
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	return rows, err
+}
+
+func homeFeedBefore(query string, args []any, before int64, beforeID uint64) (string, []any) {
+	if beforeID == 0 {
+		return query, args
+	}
+	return query + " AND (p.publish_time < FROM_UNIXTIME(?) OR (p.publish_time = FROM_UNIXTIME(?) AND p.id < ?))",
+		append(args, before, before, beforeID)
 }
 
 func (r *KnowPostRepository) ListHomeFeed(ctx context.Context, userID uint64, before int64, beforeID uint64, limit int) ([]KnowPostFeedRow, error) {

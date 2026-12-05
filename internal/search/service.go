@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -145,13 +146,18 @@ type ESConfig struct {
 
 // SearchService 封装 Elasticsearch 客户端并提供搜索相关操作。
 type SearchService struct {
-	client    *elasticsearch.Client
-	indexName string
-	counter   SearchCounterClient
-	logger    *zap.Logger
+	client     *elasticsearch.Client
+	indexName  string
+	counter    SearchCounterClient
+	logger     *zap.Logger
+	visibility *PublicPostLookup
 }
 
 func (s *SearchService) liveAlias() string { return s.indexName + "-live" }
+
+func (s *SearchService) SetPublicPostLookup(lookup *PublicPostLookup) {
+	s.visibility = lookup
+}
 
 // NewSearchService creates the client. The worker prepares the index.
 func NewSearchService(cfg ESConfig, counter SearchCounterClient, logger *zap.Logger) (*SearchService, error) {
@@ -245,22 +251,17 @@ func (s *SearchService) Search(ctx context.Context, keyword string, size int, ta
 	if size <= 0 {
 		size = defaultSearchSize
 	}
+	size = min(size, 100)
 
 	tags := parseCSV(tagsCSV)
 	afterValues := parseAfter(after)
 
-	body, err := s.buildSearchQuery(keyword, tags, afterValues, size)
-	if err != nil {
-		return nil, err
-	}
-
-	raw, err := s.executeSearch(ctx, body)
+	raw, nextAfter, hasMore, err := s.searchPublicPage(ctx, keyword, tags, afterValues, size)
 	if err != nil {
 		return nil, err
 	}
 
 	items, likedMap, favedMap := s.decodeAndEnrich(ctx, raw, currentUserID)
-	nextAfter, hasMore := s.buildCursor(raw, size)
 
 	items = s.applyLikedFaved(items, likedMap, favedMap)
 
@@ -381,6 +382,48 @@ type searchHit struct {
 	Highlight map[string][]string `json:"highlight"`
 }
 
+func (s *SearchService) searchPublicPage(ctx context.Context, keyword string, tags []string, after []interface{}, size int) ([]searchHit, *string, bool, error) {
+	var filtered []searchHit
+	for range 4 {
+		body, err := s.buildSearchQuery(keyword, tags, after, size)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		hits, err := s.executeSearch(ctx, body)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if s.visibility == nil {
+			next, more := s.buildCursor(hits, size)
+			return hits, next, more, nil
+		}
+		ids := make([]string, len(hits))
+		for i, hit := range hits {
+			ids[i] = hit.Source.ID
+		}
+		public, err := s.visibility.find(ctx, ids)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		for i, hit := range hits {
+			if _, ok := public[hit.Source.ID]; !ok {
+				continue
+			}
+			filtered = append(filtered, hit)
+			if len(filtered) == size {
+				next, _ := s.buildCursor(hits[:i+1], 1)
+				return filtered, next, next != nil && (i+1 < len(hits) || len(hits) >= size), nil
+			}
+		}
+		if len(hits) < size || len(hits[len(hits)-1].Sort) == 0 {
+			return filtered, nil, false, nil
+		}
+		after = hits[len(hits)-1].Sort
+	}
+	next := encodeAfter(after)
+	return filtered, &next, true, nil
+}
+
 // executeSearch 发送 ES 搜索请求并返回原始响应。
 func (s *SearchService) executeSearch(ctx context.Context, query []byte) ([]searchHit, error) {
 	buf := bytes.NewBuffer(query)
@@ -497,6 +540,11 @@ func (s *SearchService) Suggest(ctx context.Context, prefix string, size int) ([
 	if size <= 0 {
 		size = defaultSuggestSize
 	}
+	size = min(size, 100)
+	candidateSize := size
+	if s.visibility != nil {
+		candidateSize = min(size*3, 100)
+	}
 
 	query := map[string]interface{}{
 		"suggest": map[string]interface{}{
@@ -504,7 +552,7 @@ func (s *SearchService) Suggest(ctx context.Context, prefix string, size int) ([
 				"prefix": prefix,
 				"completion": map[string]interface{}{
 					"field": "suggest",
-					"size":  size,
+					"size":  candidateSize,
 				},
 			},
 		},
@@ -533,6 +581,7 @@ func (s *SearchService) Suggest(ctx context.Context, prefix string, size int) ([
 		Suggest map[string][]struct {
 			Options []struct {
 				Text string `json:"text"`
+				ID   string `json:"_id"`
 			} `json:"options"`
 		} `json:"suggest"`
 	}
@@ -541,11 +590,34 @@ func (s *SearchService) Suggest(ctx context.Context, prefix string, size int) ([
 	}
 
 	options := result.Suggest["title-suggest"]
+	var public map[string]publicPost
+	if s.visibility != nil {
+		var ids []string
+		for _, entry := range options {
+			for _, option := range entry.Options {
+				ids = append(ids, option.ID)
+			}
+		}
+		public, err = s.visibility.find(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+	}
 	seen := make(map[string]struct{}, size)
 	suggestions := make([]string, 0, size)
 	for _, entry := range options {
 		for _, option := range entry.Options {
 			text := option.Text
+			if s.visibility != nil {
+				post, ok := public[option.ID]
+				if !ok {
+					continue
+				}
+				current := buildSuggestField(post.Title, post.Tags)
+				if current == nil || !slices.Contains(current.Input, text) {
+					continue
+				}
+			}
 			if text == "" {
 				continue
 			}

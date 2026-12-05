@@ -45,13 +45,25 @@ func adjacent(file, next string) bool {
 func logKey(id, file string) string { return "archive/" + id + "/" + file }
 
 func sourceID(ctx context.Context, conn *sql.Conn) (string, error) {
-	var id, gtid string
+	var id, gtid, format string
 	var readOnly bool
-	err := conn.QueryRowContext(ctx, "SELECT @@server_uuid, @@gtid_mode, @@read_only").Scan(&id, &gtid, &readOnly)
-	if err == nil && (gtid != "OFF" || readOnly) {
-		err = errors.New("archive source must be the writable GTID-OFF server")
+	err := conn.QueryRowContext(ctx, "SELECT @@server_uuid, @@gtid_mode, @@read_only, @@binlog_format").Scan(&id, &gtid, &readOnly, &format)
+	if err != nil {
+		return "", err
 	}
-	return id, err
+	if gtid != "OFF" || readOnly || format != "ROW" {
+		return "", errors.New("archive source must be the writable GTID-OFF server with ROW binlog")
+	}
+	var file, includeDB, excludeDB, executedGTIDs string
+	var offset uint64
+	err = conn.QueryRowContext(ctx, "SHOW MASTER STATUS").Scan(&file, &offset, &includeDB, &excludeDB, &executedGTIDs)
+	if err != nil {
+		return "", fmt.Errorf("read source binlog settings: %w", err)
+	}
+	if includeDB != "" || excludeDB != "" {
+		return "", errors.New("instance backup requires unfiltered source binlogs")
+	}
+	return id, nil
 }
 
 type binaryLog struct {

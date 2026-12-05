@@ -20,8 +20,6 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-const schema = "zhiguang"
-
 type server struct{ address, user, password string }
 
 func mysqlServer(address, role string) server {
@@ -141,6 +139,9 @@ func Run(ctx context.Context, args []string) error {
 				_, err := repo.readJSON(c, dailyKey(now.Format(time.DateOnly)), &saved)
 				if errors.Is(err, os.ErrNotExist) {
 					return fullForDay(c, repo, source, now.Format(time.DateOnly))
+				}
+				if err == nil && saved.Scope != instanceScope {
+					return errors.New("daily manifest is not an instance backup; configure a new BACKUP_PREFIX")
 				}
 				return err
 			}, 2*time.Hour)

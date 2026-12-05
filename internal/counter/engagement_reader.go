@@ -59,12 +59,35 @@ func (c *EngagementConsumer) Start(ctx context.Context) {
 }
 
 func (c *EngagementConsumer) consumePartition(ctx context.Context, generation *kafka.Generation, topic string, partition kafka.PartitionAssignment) {
+	var start int64
+	for ctx.Err() == nil {
+		read, cancel := context.WithTimeout(ctx, 3*time.Second)
+		next, err := c.service.nextEngagementOffset(read, partition.ID)
+		cancel()
+		if err == nil {
+			start = next
+			break
+		}
+		c.service.logger.Warn("read engagement database offset", zap.Int("partition", partition.ID), zap.Error(err))
+		if !contextutil.Sleep(ctx, time.Second) {
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if partition.Offset > start {
+		c.service.logger.Error("Kafka offset is ahead of MySQL; reconcile before consuming",
+			zap.Int("partition", partition.ID), zap.Int64("mysql_next", start), zap.Int64("kafka_next", partition.Offset))
+		<-ctx.Done()
+		return
+	}
 	reader := kafka.NewReader(kafka.ReaderConfig{
 		Brokers: c.config.Brokers, Topic: topic, Partition: partition.ID, Dialer: c.config.Dialer,
 		MinBytes: 1, MaxBytes: 1 << 20, MaxWait: 100 * time.Millisecond, QueueCapacity: 128,
 	})
 	defer reader.Close()
-	if err := reader.SetOffset(partition.Offset); err != nil {
+	if err := reader.SetOffset(start); err != nil {
 		c.service.logger.Error("set engagement partition offset", zap.Int("partition", partition.ID), zap.Error(err))
 		<-ctx.Done()
 		return

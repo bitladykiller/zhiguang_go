@@ -70,6 +70,9 @@ func fullForDay(ctx context.Context, repo repository, source server, day string)
 	if day != "" {
 		var existing manifest
 		_, err := repo.readJSON(ctx, dailyKey(day), &existing)
+		if err == nil && existing.Scope != instanceScope {
+			return errors.New("daily manifest is not an instance backup; configure a new BACKUP_PREFIX")
+		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -94,15 +97,18 @@ func backupReplica(ctx context.Context, replica server) (*sql.Conn, func(), stri
 	if err != nil {
 		return nil, nil, "", err
 	}
-	var id string
+	var id, scheduler string
 	var readOnly bool
 	var workers int
-	err = conn.QueryRowContext(ctx, "SELECT @@server_uuid, @@super_read_only, @@replica_parallel_workers").Scan(&id, &readOnly, &workers)
+	err = conn.QueryRowContext(ctx, "SELECT @@server_uuid, @@super_read_only, @@replica_parallel_workers, @@event_scheduler").Scan(&id, &readOnly, &workers, &scheduler)
 	if err == nil && (!readOnly || workers > 1) {
 		err = errors.New("expected a super-read-only replica with at most one replication worker")
 	}
 	if err == nil {
 		err = lock(ctx, conn, "zhiguang-replica-backup")
+	}
+	if err == nil && scheduler == "ON" {
+		err = errors.New("instance backup requires event_scheduler OFF on the replica")
 	}
 	if err != nil {
 		closeConn()
@@ -160,7 +166,7 @@ func snapshot(ctx context.Context, repo repository, replica server, source, day 
 	if err != nil {
 		return err
 	}
-	saved := manifest{Source: source, At: time.Now().UTC(), Start: start, Dump: object}
+	saved := manifest{Scope: instanceScope, Source: source, At: time.Now().UTC(), Start: start, Dump: object}
 	if day != "" {
 		key = dailyKey(day)
 	} else {
@@ -192,13 +198,11 @@ func dumpReplica(ctx context.Context, repo repository, replica server, source, f
 		state["Replica_SQL_Running"] != "Yes" || lagErr != nil || lag > 30 {
 		return start, errors.New("replica source mismatch, replication stopped, or delay over 30 seconds")
 	}
-	var otherTables int
-	query := "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_type = 'BASE TABLE' AND engine <> 'InnoDB'"
-	if err := conn.QueryRowContext(ctx, query, schema).Scan(&otherTables); err != nil {
-		return start, err
-	}
-	if otherTables != 0 {
-		return start, errors.New("full backup requires InnoDB tables")
+	for _, filter := range []string{"Replicate_Do_DB", "Replicate_Ignore_DB", "Replicate_Do_Table",
+		"Replicate_Ignore_Table", "Replicate_Wild_Do_Table", "Replicate_Wild_Ignore_Table", "Replicate_Rewrite_DB"} {
+		if state[filter] != "" {
+			return start, fmt.Errorf("instance backup requires unfiltered replication: %s", filter)
+		}
 	}
 	var marker replicaPause
 	etag, err := repo.readJSON(ctx, key, &marker)
@@ -235,8 +239,10 @@ func dumpReplica(ctx context.Context, repo repository, replica server, source, f
 		return start, err
 	}
 	z := gzip.NewWriter(f)
-	cmd := replica.command(ctx, "mysqldump", "--single-transaction", "--quick",
-		"--set-gtid-purged=OFF", "--no-tablespaces", "--skip-column-statistics", "--databases", schema)
+	cmd := replica.command(ctx, "mysqldump", "--all-databases", "--single-transaction", "--quick",
+		"--routines", "--events", "--triggers", "--flush-privileges", "--set-gtid-purged=OFF",
+		"--ignore-table=mysql.slave_master_info", "--ignore-table=mysql.slave_relay_log_info",
+		"--ignore-table=mysql.slave_worker_info", "--skip-column-statistics")
 	cmd.Stdout = z
 	dumpErr := cmd.Run()
 	return start, errors.Join(dumpErr, z.Close(), f.Close())

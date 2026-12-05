@@ -323,6 +323,7 @@ func TestPublish_OutboxWriteFailure_Rollback(t *testing.T) {
 		WithArgs("published", sqlmock.AnyArg(), sqlmock.AnyArg(), uint64(1), uint64(42), "draft").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	// outbox INSERT 失败
+	mock.ExpectQuery("FROM know_post_search_rebuild_progress").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectExec("INSERT INTO know_post_search_jobs").
 		WithArgs(uint64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))

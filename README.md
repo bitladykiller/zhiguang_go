@@ -612,7 +612,9 @@ flowchart TD
 
 公开知文在索引处理后随 Elasticsearch 刷新进入搜索结果。任务按知文合并，写入失败或领取后宕机时约 10 秒后可再次领取。外部版本号防止较旧的写入覆盖更新后的索引，完成操作只更新当前任务版本。迁移会为已有知文登记一次补索引任务，正文缺失的历史知文仍可按标题或摘要检索。
 
-工作器通过 `FOR UPDATE SKIP LOCKED` 分批领取、批量回查和 Bulk 写入。运行 `./scripts/compose-up-local.sh exec -T app ./rebuild-search -config config/config-docker.yaml` 可从 MySQL 重建物理索引。回填期间同步增量，校验后切换搜索别名。详见 [重建流程](docs/modules/07-搜索投影模块.md#b8-全量重建索引)。
+搜索和补全从 Elasticsearch 取候选，再批量向 MySQL 主库校验公开状态。补全还核对当前标题或标签。搜索最多扫描四批候选，游标沿已扫描的 ES 排序位置推进。
+
+工作器通过 `FOR UPDATE SKIP LOCKED` 分批领取并批量写入。重建命令持久化回填游标，等待增量待办处理完成，刷新目标索引后切换别名。详见 [重建流程](docs/modules/07-搜索投影模块.md#b8-全量重建索引)。
 
 #### 本地双实例部署
 

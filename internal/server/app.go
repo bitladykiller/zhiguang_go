@@ -141,9 +141,10 @@ func (a *App) run(parent context.Context) error {
 	}
 
 	cancel()
+	shutdownBase := context.WithoutCancel(parent)
 
 	// 第一阶段: 停止接受新 HTTP 请求（优雅关闭）
-	shutdownHTTPCtx, shutdownHTTPCancel := context.WithTimeout(parent, shutdownTimeoutHTTP)
+	shutdownHTTPCtx, shutdownHTTPCancel := context.WithTimeout(shutdownBase, shutdownTimeoutHTTP)
 	shutdownErr := httpServer.Shutdown(shutdownHTTPCtx)
 	shutdownHTTPCancel()
 	if shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) {
@@ -155,12 +156,12 @@ func (a *App) run(parent context.Context) error {
 	}
 
 	// 第二阶段: 等待后台 runner 完成积压工作
-	runnersCtx, runnersCancel := context.WithTimeout(parent, shutdownTimeoutRunners)
+	runnersCtx, runnersCancel := context.WithTimeout(shutdownBase, shutdownTimeoutRunners)
 	a.waitBackgroundRunners(runnersCtx, &runnerWG)
 	runnersCancel()
 
 	// 第三阶段: 执行资源清理函数
-	cleanupCtx, cleanupCancel := context.WithTimeout(parent, shutdownTimeoutCleanup)
+	cleanupCtx, cleanupCancel := context.WithTimeout(shutdownBase, shutdownTimeoutCleanup)
 	cleanupErr := a.runCleanup(cleanupCtx)
 	cleanupCancel()
 

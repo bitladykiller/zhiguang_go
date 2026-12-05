@@ -10,10 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/elastic/go-elasticsearch/v8"
 	"go.uber.org/zap"
 
 	"github.com/zhiguang/app/internal/counter"
+	"github.com/zhiguang/app/pkg/testutil"
 )
 
 // ---------------------------------------------------------------------------
@@ -22,6 +24,60 @@ import (
 
 type mockTransport struct {
 	roundTrip func(req *http.Request) (*http.Response, error)
+}
+
+func TestSearchSkipsRevokedPostAndFillsPage(t *testing.T) {
+	conn, db, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	visible := sqlmock.NewRows([]string{"id", "title", "tags"})
+	db.ExpectQuery("status = 'published' AND visible = 'public'").WithArgs(1).WillReturnRows(visible)
+	db.ExpectQuery("status = 'published' AND visible = 'public'").WithArgs(2).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "title", "tags"}).AddRow(2, "public", nil))
+	calls := 0
+	client := newMockClient(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return mockESResponse(200, `{"hits":{"hits":[{"_source":{"id":"1","title":"stale"},"sort":[1,"1"],"highlight":{"body":["stale body"]}}]}}`), nil
+		}
+		body, readErr := io.ReadAll(req.Body)
+		if readErr != nil || !strings.Contains(string(body), `"search_after":[1,"1"]`) {
+			t.Fatalf("ES scan did not advance: %s, %v", body, readErr)
+		}
+		return mockESResponse(200, `{"hits":{"hits":[{"_source":{"id":"2","title":"public"},"sort":[1,"2"]}]}}`), nil
+	})
+	svc := &SearchService{client: client, indexName: "test", visibility: NewPublicPostLookup(testutil.GormDB(t, conn))}
+	got, err := svc.Search(t.Context(), "go", 1, "", "", nil)
+	if err != nil || len(got.Items) != 1 || got.Items[0].ID != "2" || got.NextAfter == nil {
+		t.Fatalf("search returned %+v, %v", got, err)
+	}
+	if err := db.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSuggestChecksCurrentTitleAndTags(t *testing.T) {
+	conn, db, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	db.ExpectQuery("status = 'published' AND visible = 'public'").WithArgs(1, 2, 3).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "title", "tags"}).
+			AddRow(2, "new title", nil).AddRow(3, "article", `["golang"]`))
+	client := newMockClient(func(*http.Request) (*http.Response, error) {
+		return mockESResponse(200, `{"suggest":{"title-suggest":[{"options":[{"_id":"1","text":"private"},{"_id":"2","text":"old title"},{"_id":"3","text":"golang"}]}]}}`), nil
+	})
+	svc := &SearchService{client: client, indexName: "test", visibility: NewPublicPostLookup(testutil.GormDB(t, conn))}
+	got, err := svc.Suggest(t.Context(), "g", 3)
+	if err != nil || len(got) != 1 || got[0] != "golang" {
+		t.Fatalf("suggest returned %v, %v", got, err)
+	}
+	if err := db.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (m *mockTransport) RoundTrip(req *http.Request) (*http.Response, error) {

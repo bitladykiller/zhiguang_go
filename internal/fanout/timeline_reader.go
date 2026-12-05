@@ -105,7 +105,7 @@ func (c timelineCursor) after(e TimelineEntry) bool {
 const tieSlack = 16
 
 // HomeTimeline 按游标归并收件箱和所关注大 V 的发件箱。
-// 拉取发件箱失败时仅返回收件箱结果。
+// 任一路不完整时返回错误，由关注流回查 MySQL。
 func (r *TimelineReader) HomeTimeline(ctx context.Context, userID uint64, cursor string, limit int) ([]TimelineEntry, string, bool, error) {
 	if r == nil || r.redisClient == nil {
 		return nil, "", false, nil
@@ -129,9 +129,7 @@ func (r *TimelineReader) HomeTimeline(ctx context.Context, userID uint64, cursor
 
 	pulled, err := r.readCelebrityBoxes(ctx, userID, cur, need)
 	if err != nil {
-		r.logger.Warn("failed to pull celebrity timelines; serving pushed entries only",
-			zap.Uint64("userID", userID), zap.Error(err))
-		pulled = nil
+		return nil, "", false, err
 	}
 
 	merged := mergeTimelines(pushed, pulled, 0)
@@ -205,7 +203,7 @@ func (r *TimelineReader) readCelebrityBoxes(ctx context.Context, userID uint64, 
 	for _, cmd := range cmds {
 		items, err := cmd.Result()
 		if err != nil {
-			continue // 单个大 V 的发件箱缺失不影响其余
+			return nil, err
 		}
 		out = append(out, toEntries(items)...)
 	}
@@ -243,22 +241,21 @@ func (r *TimelineReader) followedCelebrities(ctx context.Context, userID uint64)
 		}
 		for _, id := range found {
 			celebs = append(celebs, id)
-			if len(celebs) >= r.cfg.MaxPullAuthors {
-				return celebs, nil
+			if len(celebs) > r.cfg.MaxPullAuthors {
+				return nil, errors.New("followed celebrity count exceeds pull limit")
 			}
 		}
 
-		if next == "" || next == cursor || len(batch) < followingScanPageSize {
+		if next == "" || len(batch) < followingScanPageSize {
 			return celebs, nil
+		}
+		if next == cursor {
+			return nil, errors.New("following cursor did not advance")
 		}
 		cursor = next
 	}
 
-	r.logger.Warn("following list scan hit the page guard; celebrities beyond it are not pulled",
-		zap.Uint64("userID", userID),
-		zap.Int("scanned", followingScanMaxPages*followingScanPageSize),
-	)
-	return celebs, nil
+	return nil, errors.New("following scan exceeded page limit")
 }
 
 // toEntries 把 Redis 的 ZSet 结果转成条目列表。

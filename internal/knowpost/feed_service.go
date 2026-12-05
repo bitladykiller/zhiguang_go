@@ -374,14 +374,14 @@ type homeTimeline interface {
 }
 
 type homeFeedCandidates interface {
-	ListHomeFeedCandidates(ctx context.Context, userID uint64, ids []uint64) ([]KnowPostFeedRow, error)
+	ListHomeFeedCandidates(ctx context.Context, userID uint64, ids []uint64, before int64, beforeID uint64) ([]KnowPostFeedRow, error)
 }
 
 func (s *KnowPostFeedService) SetHomeTimeline(timeline homeTimeline) {
 	s.timeline = timeline
 }
 
-func (s *KnowPostFeedService) projectedHomePage(ctx context.Context, userID uint64, cursor string, limit int) []KnowPostFeedRow {
+func (s *KnowPostFeedService) projectedHomePage(ctx context.Context, userID uint64, cursor string, limit int, before int64, beforeID uint64) []KnowPostFeedRow {
 	repo, ok := s.repo.(homeFeedCandidates)
 	if s.timeline == nil || !ok {
 		return nil
@@ -392,7 +392,7 @@ func (s *KnowPostFeedService) projectedHomePage(ctx context.Context, userID uint
 	if err != nil || len(ids) < limit {
 		return nil
 	}
-	rows, err := repo.ListHomeFeedCandidates(read, userID, ids)
+	rows, err := repo.ListHomeFeedCandidates(read, userID, ids, before, beforeID)
 	if err != nil || len(rows) < limit {
 		return nil
 	}
@@ -423,9 +423,11 @@ func (s *KnowPostFeedService) GetHomeFeed(ctx context.Context, userID uint64, cu
 	if err != nil {
 		return nil, err
 	}
-	rows := s.projectedHomePage(ctx, userID, cursor, size+1)
+	rows := s.projectedHomePage(ctx, userID, cursor, size+1, before, beforeID)
 	if len(rows) == 0 {
-		rows, err = repo.ListHomeFeed(ctx, userID, before, beforeID, size+1)
+		read, cancel := context.WithTimeout(ctx, time.Second)
+		rows, err = repo.ListHomeFeed(read, userID, before, beforeID, size+1)
+		cancel()
 	}
 	release()
 	if err != nil {

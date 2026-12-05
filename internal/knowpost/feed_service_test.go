@@ -614,3 +614,35 @@ func TestHomeFeedUsesCurrentRelationsAndCompositeCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type fixedHomeTimeline []uint64
+
+func (ids fixedHomeTimeline) HomeTimelinePage(context.Context, uint64, string, int) ([]uint64, string, bool, error) {
+	return ids, "", true, nil
+}
+
+func TestHomeFeedRejectsFullProjectionMissingNewerPost(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	svc := NewKnowPostFeedService(NewKnowPostRepository(testutil.GormDB(t, db)), nil, nil, zap.NewNop(), nil)
+	svc.SetHomeTimeline(fixedHomeTimeline{4, 3})
+	const at = 1800000000
+	mock.ExpectBegin()
+	mock.ExpectQuery("p.id IN").WithArgs(42, 4, 3, "published", "public", "followers").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "published_unix"}).AddRow(4, at).AddRow(3, at))
+	mock.ExpectQuery("p.id NOT IN").WithArgs(42, "published", "public", "followers", at, at, 3, 4, 3).
+		WillReturnRows(sqlmock.NewRows([]string{"missing"}).AddRow(true))
+	mock.ExpectCommit()
+	mock.ExpectQuery("SELECT id, creator_id, publish_time").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "published_unix"}).AddRow(5, at).AddRow(4, at))
+	page, err := svc.GetHomeFeed(t.Context(), 42, "", 1)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "5" || page.NextCursor != "t:1800000000:5" {
+		t.Fatalf("fallback page = %+v, err = %v", page, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}

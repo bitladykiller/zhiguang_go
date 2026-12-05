@@ -3,6 +3,7 @@ package outbox
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -48,15 +49,31 @@ func (r testMessageReader) CommitMessages(ctx context.Context, msgs ...kafka.Mes
 
 func (r testMessageReader) Close() error { return nil }
 
+func TestStartOpensReaderAgainAfterEOF(t *testing.T) {
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
+	opened := 0
+	c.openReader = func() messageReader {
+		opened++
+		return testMessageReader{fetch: func(context.Context) (kafka.Message, error) {
+			return kafka.Message{}, io.EOF
+		}}
+	}
+	c.Start(t.Context())
+	c.Start(t.Context())
+	if opened != 2 {
+		t.Fatalf("opened %d readers, want 2", opened)
+	}
+}
+
 func TestStart_RetriesDeadLetterAndCommitBeforeFetchingAgain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	msg := kafka.Message{Topic: CanalOutboxTopic, Partition: 2, Offset: 7, Value: []byte("{invalid")}
 	var recorded, committed, fetched int
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
 	c.group = "search"
 	c.retryDelay = time.Millisecond
-	c.reader = testMessageReader{
+	reader := testMessageReader{
 		fetch: func(context.Context) (kafka.Message, error) {
 			fetched++
 			if fetched == 1 {
@@ -79,6 +96,7 @@ func TestStart_RetriesDeadLetterAndCommitBeforeFetchingAgain(t *testing.T) {
 			return nil
 		},
 	}
+	c.openReader = func() messageReader { return reader }
 	c.SetFailedMessageRecorder(recorderFunc(func(_ context.Context, group string, failed kafka.Message, cause error) error {
 		recorded++
 		if group != "search" || failed.Partition != 2 || failed.Offset != 7 || cause == nil {
@@ -106,16 +124,13 @@ func (r *mockRecorder) Record(_ context.Context, group string, msg kafka.Message
 // --- NewConsumer ---
 
 func TestNewConsumer_NilArgs(t *testing.T) {
-	if got := NewConsumer(nil, &mockHandler{}, nil); got != nil {
-		t.Error("expected nil when reader is nil")
-	}
-	if got := NewConsumer(&kafka.Reader{}, nil, nil); got != nil {
+	if got := NewConsumer(kafka.ReaderConfig{}, nil, nil); got != nil {
 		t.Error("expected nil when handler is nil")
 	}
 }
 
 func TestNewConsumer_Defaults(t *testing.T) {
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
 	if c == nil {
 		t.Fatal("expected non-nil consumer")
 	}
@@ -132,7 +147,7 @@ func TestNewConsumer_Defaults(t *testing.T) {
 
 func TestNewConsumer_Logger(t *testing.T) {
 	logger := zap.NewNop()
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, logger)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, logger)
 	if c.logger != logger {
 		t.Error("logger not set")
 	}
@@ -141,7 +156,7 @@ func TestNewConsumer_Logger(t *testing.T) {
 // --- SetFailedMessageRecorder ---
 
 func TestSetFailedMessageRecorder(t *testing.T) {
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
 	rec := &mockRecorder{}
 	c.SetFailedMessageRecorder(rec)
 	if c.failureRecorder != rec {
@@ -259,7 +274,7 @@ func TestExtractRows_EmptyPayloadString(t *testing.T) {
 func TestHandleMessage_EmptyPayloadRowSkipped(t *testing.T) {
 	payload := `{"table":"outbox","type":"INSERT","data":[{"aggregate_type":"knowpost","aggregate_id":"1","type":"KnowPostPublished","payload":""}]}`
 	handler := &mockHandler{}
-	c := NewConsumer(&kafka.Reader{}, handler, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, handler, nil)
 	err := c.handleMessage(context.Background(), []byte(payload))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -269,7 +284,7 @@ func TestHandleMessage_EmptyPayloadRowSkipped(t *testing.T) {
 func TestHandleMessage_HandlerError(t *testing.T) {
 	payload := `{"table":"outbox","type":"INSERT","data":[{"aggregate_type":"knowpost","aggregate_id":"1","type":"KnowPostPublished","payload":"{}"}]}`
 	handler := &mockHandler{err: errors.New("handler failed")}
-	c := NewConsumer(&kafka.Reader{}, handler, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, handler, nil)
 	err := c.handleMessage(context.Background(), []byte(payload))
 	if err == nil {
 		t.Fatal("expected error from handler")
@@ -279,7 +294,7 @@ func TestHandleMessage_HandlerError(t *testing.T) {
 func TestHandleMessage_HandlerErrorSecondRow(t *testing.T) {
 	payload := `{"table":"outbox","type":"INSERT","data":[{"aggregate_type":"a","aggregate_id":"1","type":"A","payload":"{}"},{"aggregate_type":"b","aggregate_id":"2","type":"B","payload":"{}"}]}`
 	handler := &mockHandler{err: errors.New("fail")}
-	c := NewConsumer(&kafka.Reader{}, handler, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, handler, nil)
 	err := c.handleMessage(context.Background(), []byte(payload))
 	if err == nil {
 		t.Fatal("expected error")
@@ -287,7 +302,7 @@ func TestHandleMessage_HandlerErrorSecondRow(t *testing.T) {
 }
 
 func TestHandleMessage_InvalidEnvelope(t *testing.T) {
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
 	err := c.handleMessage(context.Background(), []byte(`{bad`))
 	if err == nil {
 		t.Fatal("expected error for invalid envelope")
@@ -297,7 +312,7 @@ func TestHandleMessage_InvalidEnvelope(t *testing.T) {
 // --- recordFailedMessage ---
 
 func TestRecordFailedMessage_NilRecorder(t *testing.T) {
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
 	if err := c.recordFailedMessage(context.Background(), kafka.Message{Value: []byte("data")}, errors.New("cause")); err == nil {
 		t.Fatal("missing dead letter recorder must fail")
 	}
@@ -305,7 +320,7 @@ func TestRecordFailedMessage_NilRecorder(t *testing.T) {
 
 func TestRecordFailedMessage_WithRecorder(t *testing.T) {
 	rec := &mockRecorder{}
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
 	c.SetFailedMessageRecorder(rec)
 	if err := c.recordFailedMessage(context.Background(), kafka.Message{Topic: CanalOutboxTopic, Value: []byte("data")}, errors.New("cause")); err != nil {
 		t.Fatal(err)
@@ -323,7 +338,7 @@ func TestRecordFailedMessage_WithRecorder(t *testing.T) {
 func TestHandleMessageWithRetry_Exhausted(t *testing.T) {
 	payload := `{"table":"outbox","type":"INSERT","data":[{"aggregate_type":"knowpost","aggregate_id":"1","type":"KnowPostPublished","payload":"{}"}]}`
 	handler := &mockHandler{err: errors.New("always fail")}
-	c := NewConsumer(&kafka.Reader{}, handler, zap.NewNop())
+	c := NewConsumer(kafka.ReaderConfig{}, handler, zap.NewNop())
 	c.maxRetries = 2
 	c.retryDelay = time.Millisecond
 
@@ -336,7 +351,7 @@ func TestHandleMessageWithRetry_Exhausted(t *testing.T) {
 func TestHandleMessageWithRetry_Success(t *testing.T) {
 	payload := `{"table":"outbox","type":"INSERT","data":[{"aggregate_type":"knowpost","aggregate_id":"1","type":"KnowPostPublished","payload":"{}"}]}`
 	handler := &mockHandler{}
-	c := NewConsumer(&kafka.Reader{}, handler, zap.NewNop())
+	c := NewConsumer(kafka.ReaderConfig{}, handler, zap.NewNop())
 	err := c.handleMessageWithRetry(context.Background(), kafka.Message{Value: []byte(payload)})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -345,7 +360,7 @@ func TestHandleMessageWithRetry_Success(t *testing.T) {
 
 func TestHandleMessageWithRetry_InvalidPayload(t *testing.T) {
 	handler := &mockHandler{}
-	c := NewConsumer(&kafka.Reader{}, handler, zap.NewNop())
+	c := NewConsumer(kafka.ReaderConfig{}, handler, zap.NewNop())
 	err := c.handleMessageWithRetry(context.Background(), kafka.Message{Value: []byte(`bad`)})
 	if err == nil {
 		t.Fatal("expected error for invalid payload")
@@ -355,12 +370,12 @@ func TestHandleMessageWithRetry_InvalidPayload(t *testing.T) {
 // --- logWarn ---
 
 func TestLogWarn_NilLogger(t *testing.T) {
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, nil)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, nil)
 	c.logWarn("test", errors.New("err"))
 }
 
 func TestLogWarn_WithLogger(t *testing.T) {
 	logger := zap.NewNop()
-	c := NewConsumer(&kafka.Reader{}, &mockHandler{}, logger)
+	c := NewConsumer(kafka.ReaderConfig{}, &mockHandler{}, logger)
 	c.logWarn("test", errors.New("err"))
 }

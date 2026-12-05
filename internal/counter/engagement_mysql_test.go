@@ -55,13 +55,46 @@ func TestEngagementKafkaToMySQL(t *testing.T) {
 	for {
 		counts, err := service.GetCounts(ctx, "knowpost", "4567", []string{"like"})
 		if err == nil && counts["like"] == 1 {
-			return
+			break
 		}
 		select {
 		case <-ctx.Done():
 			t.Fatalf("Kafka consumer did not persist engagement: %v", err)
 		case <-ticker.C:
 		}
+	}
+	cancel()
+	<-done
+
+	// Simulate a restored database before the accepted command was applied.
+	err = db.Transaction(func(tx *gorm.DB) error {
+		for _, table := range []string{"engagement_receipts", "engagement_relations", "engagement_counts", "engagement_offsets"} {
+			if deleteErr := tx.Exec("DELETE FROM " + table).Error; deleteErr != nil {
+				return deleteErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, cancelRecovery := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancelRecovery()
+	plan, err := service.ReplayEngagement(recovery, []string{broker}, 0, 1, false)
+	if err != nil || plan.Start != 0 || plan.Committed != 1 {
+		t.Fatalf("recovery preview = %+v, %v", plan, err)
+	}
+	if _, replayErr := service.ReplayEngagement(recovery, []string{broker}, 0, 2, true); replayErr == nil {
+		t.Fatal("replay accepted a stop offset above the high watermark")
+	}
+	for range 2 {
+		if _, replayErr := service.ReplayEngagement(recovery, []string{broker}, 0, 1, true); replayErr != nil {
+			t.Fatal(replayErr)
+		}
+	}
+	counts, err := service.GetCounts(recovery, "knowpost", "4567", []string{"like"})
+	if err != nil || counts["like"] != 1 {
+		t.Fatalf("replayed counts = %v, %v", counts, err)
 	}
 }
 

@@ -40,8 +40,8 @@ type Consumer struct {
 //
 // reader 应订阅 outbox.CanalOutboxTopic，并使用独立的消费者组，
 // 这样扩散与搜索、关系投影各自独立推进位点，互不阻塞。
-func NewConsumer(reader *kafka.Reader, service *Service, logger *zap.Logger) *Consumer {
-	if reader == nil || service == nil {
+func NewConsumer(reader kafka.ReaderConfig, service *Service, logger *zap.Logger) *Consumer {
+	if service == nil {
 		return nil
 	}
 	if logger == nil {

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
 	"github.com/zhiguang/app/internal/counter"
@@ -39,7 +40,7 @@ func initFanout(
 	}
 
 	consumer := fanout.NewConsumer(
-		messaging.NewKafkaReaderWithGroupFromLatest(&cfg.Kafka, outbox.CanalOutboxTopic, outbox.FanoutConsumerGroup),
+		messaging.GroupReaderConfig(&cfg.Kafka, outbox.CanalOutboxTopic, outbox.FanoutConsumerGroup, kafka.LastOffset),
 		svc,
 		logger,
 	)

@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 
@@ -45,9 +47,9 @@ func TestAppRunCancelsRunnersAndExecutesCleanup(t *testing.T) {
 	}, zap.NewNop(), runner)
 
 	cleanupCalled := make(chan struct{})
-	app.AddCleanup(func(context.Context) error {
+	app.AddCleanup(func(ctx context.Context) error {
 		close(cleanupCalled)
-		return nil
+		return ctx.Err()
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -85,5 +87,27 @@ func TestAppRunCancelsRunnersAndExecutesCleanup(t *testing.T) {
 	case <-cleanupCalled:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cleanup callback was not executed")
+	}
+}
+
+func TestReadinessRejectsReadOnlyMySQL(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	router := gin.New()
+	NewHealthChecker(db, nil).RegisterRoutes(&router.RouterGroup)
+	for _, writable := range []bool{false, true} {
+		mock.ExpectQuery("SELECT NOT").WillReturnRows(sqlmock.NewRows([]string{"writable"}).AddRow(writable))
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+		want := http.StatusServiceUnavailable
+		if writable {
+			want = http.StatusOK
+		}
+		if response.Code != want {
+			t.Fatalf("writable=%t: got %d, want %d", writable, response.Code, want)
+		}
 	}
 }

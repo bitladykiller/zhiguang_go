@@ -108,9 +108,20 @@ WHERE post_id IN ?`, searchJobIDs(jobs)).Error
 	if err != nil {
 		return len(jobs), err
 	}
+	err = db.Transaction(func(tx *gorm.DB) error {
+		var gate int
+		if lockErr := tx.Raw("SELECT id FROM know_post_search_rebuild_progress WHERE id = 1 FOR SHARE").Row().Scan(&gate); lockErr != nil {
+			return lockErr
+		}
+		return w.writeBatch(ctx, tx, docs, jobs)
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	return len(jobs), err
+}
+
+func (w *IndexWorker) writeBatch(ctx context.Context, db *gorm.DB, docs []*SearchIndexDoc, jobs []searchJob) error {
 	var target string
 	if err := db.Raw("SELECT COALESCE(MAX(target_index), '') FROM know_post_search_rebuild").Row().Scan(&target); err != nil {
-		return len(jobs), err
+		return err
 	}
 	svc := w.projector.searchSvc
 	var mirror []error
@@ -120,10 +131,10 @@ WHERE post_id IN ?`, searchJobIDs(jobs)).Error
 	}
 	statuses, err := svc.bulkIndex(ctx, svc.liveAlias(), docs, jobs)
 	if err != nil {
-		return len(jobs), err
+		return err
 	}
 	if mirrorErr != nil {
-		return len(jobs), fmt.Errorf("mirror search rebuild: %w", mirrorErr)
+		return fmt.Errorf("mirror search rebuild: %w", mirrorErr)
 	}
 	for i, status := range mirror {
 		if status != nil {
@@ -139,9 +150,9 @@ WHERE post_id IN ?`, searchJobIDs(jobs)).Error
 		done = append(done, []any{jobs[i].PostID, jobs[i].Version})
 	}
 	if len(done) == 0 {
-		return len(jobs), fmt.Errorf("all %d search jobs failed", len(jobs))
+		return fmt.Errorf("all %d search jobs failed", len(jobs))
 	}
-	return len(jobs), db.Exec(`
+	return db.Exec(`
 UPDATE know_post_search_jobs SET next_attempt_at = NULL
 WHERE (post_id, version) IN ?`, done).Error
 }

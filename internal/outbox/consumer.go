@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/segmentio/kafka-go"
@@ -74,7 +75,7 @@ type FailedMessageRecorder interface {
 //	consumer.SetFailedMessageRecorder(recorder)
 //	go consumer.Start(ctx)
 type Consumer struct {
-	reader          messageReader
+	openReader      func() messageReader
 	group           string
 	handler         RowHandler
 	logger          *zap.Logger
@@ -89,24 +90,17 @@ type messageReader interface {
 	Close() error
 }
 
-// NewConsumer 创建 outbox 消费者实例。
-//
-// 参数：
-//   - reader: Kafka Reader，已配置好 topic 和 consumer group
-//   - handler: 行处理器，实现 RowHandler 接口
-//   - logger: 日志记录器，可为 nil
-//
-// 返回值：*Consumer，reader 或 handler 为 nil 时返回 nil
-func NewConsumer(reader *kafka.Reader, handler RowHandler, logger *zap.Logger) *Consumer {
-	if reader == nil || handler == nil {
+// NewConsumer 在每次运行时创建 Kafka Reader。
+func NewConsumer(cfg kafka.ReaderConfig, handler RowHandler, logger *zap.Logger) *Consumer {
+	if handler == nil {
 		return nil
 	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 	return &Consumer{
-		reader:     reader,
-		group:      reader.Config().GroupID,
+		openReader: func() messageReader { return kafka.NewReader(cfg) },
+		group:      cfg.GroupID,
 		handler:    handler,
 		logger:     logger,
 		maxRetries: 3,
@@ -133,12 +127,16 @@ func (c *Consumer) Start(ctx context.Context) {
 	if c == nil {
 		return
 	}
-	defer c.reader.Close()
+	if ctx.Err() != nil {
+		return
+	}
+	reader := c.openReader()
+	defer reader.Close()
 
 	for {
-		msg, err := c.reader.FetchMessage(ctx)
+		msg, err := reader.FetchMessage(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, io.EOF) {
 				return
 			}
 			c.logWarn("fetch outbox kafka message failed", err)
@@ -167,7 +165,7 @@ func (c *Consumer) Start(ctx context.Context) {
 		}
 
 		if !c.retryUntilDone(ctx, "commit outbox kafka message", "commit", func() error {
-			return c.reader.CommitMessages(ctx, msg)
+			return reader.CommitMessages(ctx, msg)
 		}) {
 			return
 		}

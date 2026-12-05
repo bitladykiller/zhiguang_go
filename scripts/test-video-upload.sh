@@ -17,6 +17,7 @@ done
 sql < db/migrations/001_initial_schema.sql
 sql < db/migrations/007_know_post_contents.sql
 sql < db/migrations/008_know_post_search_jobs.sql
+sql < db/migrations/012_search_rebuild_progress.sql
 sql < db/migrations/010_know_post_videos.sql
 export ZG_VIDEO_TEST_DSN="root:$secret@tcp($(docker port "$db" 3306/tcp))/zg_video?parseTime=true&loc=Local"
 export ZG_VIDEO_TEST_S3="http://$(docker port "$s3" 9000/tcp)"

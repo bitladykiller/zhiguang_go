@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -25,6 +26,9 @@ func restore(ctx context.Context, repo repository, target server, key string, st
 	}
 	if _, err := uuid.Parse(saved.Source); err != nil || !logFileName.MatchString(saved.Start.File) || saved.Start.Pos < 4 {
 		return errors.New("invalid snapshot manifest")
+	}
+	if saved.Scope != "" && saved.Scope != instanceScope {
+		return fmt.Errorf("unsupported backup scope %q", saved.Scope)
 	}
 	var state checkpoint
 	if _, err := repo.readJSON(ctx, checkpointKey, &state); err != nil {
@@ -42,16 +46,20 @@ func restore(ctx context.Context, repo repository, target server, key string, st
 	if err := lock(ctx, conn, "zhiguang-restore"); err != nil {
 		return err
 	}
-	var targetID string
+	var targetID, gtidMode string
+	var writable bool
 	var schemas, channels int
-	err = conn.QueryRowContext(ctx, `SELECT @@server_uuid,
+	err = conn.QueryRowContext(ctx, `SELECT @@server_uuid, @@gtid_mode, NOT @@read_only,
 		(SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','sys','performance_schema','information_schema')),
-		(SELECT COUNT(*) FROM performance_schema.replication_connection_configuration)`).Scan(&targetID, &schemas, &channels)
+		(SELECT COUNT(*) FROM performance_schema.replication_connection_configuration)`).Scan(&targetID, &gtidMode, &writable, &schemas, &channels)
 	if err != nil {
 		return err
 	}
 	if targetID == saved.Source || schemas != 0 || channels != 0 {
 		return errors.New("restore requires a fresh isolated instance with no application schemas or replication")
+	}
+	if !writable || gtidMode != "OFF" {
+		return errors.New("restore target must be writable and use GTID OFF")
 	}
 	dir, err := os.MkdirTemp("", "mysql-restore-")
 	if err != nil {
@@ -65,6 +73,11 @@ func restore(ctx context.Context, repo repository, target server, key string, st
 	roll := filepath.Join(dir, "replay.sql")
 	if err := prepareReplay(ctx, repo, dir, roll, saved, stop); err != nil {
 		return err
+	}
+	if saved.Scope == instanceScope {
+		if _, schedulerErr := conn.ExecContext(ctx, "SET GLOBAL event_scheduler = OFF"); schedulerErr != nil {
+			return fmt.Errorf("disable events on restore target: %w", schedulerErr)
+		}
 	}
 	f, err := os.Open(dump)
 	if err != nil {
@@ -83,6 +96,9 @@ func restore(ctx context.Context, repo repository, target server, key string, st
 	defer replay.Close()
 	cmd := target.command(ctx, "mysql", "--binary-mode", "--init-command=SET SESSION sql_log_bin=0")
 	cmd.Stdin = io.MultiReader(z, replay)
+	if saved.Scope == instanceScope {
+		cmd.Stdin = io.MultiReader(cmd.Stdin, strings.NewReader("\nFLUSH PRIVILEGES;\n"))
+	}
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("restore failed; discard the partial restore instance: %w", err)
 	}
@@ -118,7 +134,10 @@ func prepareReplay(ctx context.Context, repo repository, dir, output string, sav
 		if err := repo.download(ctx, entry.Object, file); err != nil {
 			return err
 		}
-		args := []string{"--verify-binlog-checksum", "--skip-gtids", "--database=" + schema}
+		args := []string{"--verify-binlog-checksum", "--skip-gtids"}
+		if saved.Scope == "" {
+			args = append(args, "--database="+legacySchema)
+		}
 		for _, p := range []struct {
 			position
 			flag string

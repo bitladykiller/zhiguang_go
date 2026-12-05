@@ -62,6 +62,14 @@ func (h *HealthChecker) RegisterRoutes(r *gin.RouterGroup) {
 			c.JSON(status, gin.H{"status": "not ready", "error": err})
 			return
 		}
+		if h.db != nil {
+			var writable bool
+			err := h.db.QueryRowContext(c.Request.Context(), "SELECT NOT (@@global.read_only OR @@global.super_read_only)").Scan(&writable)
+			if err != nil || !writable {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"status": "not ready", "error": "mysql writer unavailable"})
+				return
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{"status": "ready"})
 	})
 

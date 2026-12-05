@@ -33,11 +33,15 @@ type artifact struct {
 }
 
 type manifest struct {
+	Scope  string    `json:"scope,omitempty"`
 	Source string    `json:"source_uuid"`
 	At     time.Time `json:"started_at"`
 	Start  position  `json:"start"`
 	Dump   artifact  `json:"dump"`
 }
+
+const instanceScope = "mysql-instance-v1"
+const legacySchema = "zhiguang"
 
 func dailyKey(day string) string { return "daily/" + day + ".json" }
 

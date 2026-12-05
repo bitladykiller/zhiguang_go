@@ -88,35 +88,30 @@ func NewKafkaReader(cfg *config.KafkaConfig, topic string) *kafka.Reader {
 // NewKafkaReaderWithGroup 创建指定主题和消费者组的 Reader。
 // 增大最小抓取批次可减少请求次数，也可能增加低流量时的等待。
 func NewKafkaReaderWithGroup(cfg *config.KafkaConfig, topic, groupID string) *kafka.Reader {
-	config := kafka.ReaderConfig{
-		Brokers:  cfg.Brokers,
-		GroupID:  groupID,
-		Topic:    topic,
-		MinBytes: 10e3, // 10KB
-		MaxBytes: 10e6, // 10MB
+	return kafka.NewReader(GroupReaderConfig(cfg, topic, groupID, kafka.FirstOffset))
+}
+
+// GroupReaderConfig builds the settings without joining the consumer group.
+func GroupReaderConfig(cfg *config.KafkaConfig, topic, groupID string, startOffset int64) kafka.ReaderConfig {
+	reader := kafka.ReaderConfig{
+		Brokers:     cfg.Brokers,
+		GroupID:     groupID,
+		Topic:       topic,
+		MinBytes:    10e3, // 10KB
+		MaxBytes:    10e6, // 10MB
+		StartOffset: startOffset,
 	}
 
 	// 应用超时配置 - 使用 ReadBatchTimeout 控制读取批次超时
 	if cfg.ReadTimeoutMs > 0 {
-		config.ReadBatchTimeout = time.Duration(cfg.ReadTimeoutMs) * time.Millisecond
+		reader.ReadBatchTimeout = time.Duration(cfg.ReadTimeoutMs) * time.Millisecond
 	}
 
-	return kafka.NewReader(config)
+	return reader
 }
 
 // NewKafkaReaderWithGroupFromLatest 让无已提交位点的组从最新位置消费。
 // 扩散消费者借此避免把保留期内的旧帖重新推入收件箱。
 func NewKafkaReaderWithGroupFromLatest(cfg *config.KafkaConfig, topic, groupID string) *kafka.Reader {
-	c := kafka.ReaderConfig{
-		Brokers:     cfg.Brokers,
-		GroupID:     groupID,
-		Topic:       topic,
-		MinBytes:    10e3,
-		MaxBytes:    10e6,
-		StartOffset: kafka.LastOffset,
-	}
-	if cfg.ReadTimeoutMs > 0 {
-		c.ReadBatchTimeout = time.Duration(cfg.ReadTimeoutMs) * time.Millisecond
-	}
-	return kafka.NewReader(c)
+	return kafka.NewReader(GroupReaderConfig(cfg, topic, groupID, kafka.LastOffset))
 }

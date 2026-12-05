@@ -28,10 +28,13 @@ func TestProcessBatchKeepsJobsWithFailedMirrorWrites(t *testing.T) {
 	mock.ExpectCommit()
 	mock.ExpectQuery("WHERE know_posts.id IN").WithArgs(7, 8).WillReturnRows(
 		sqlmock.NewRows([]string{"id", "status", "visible"}).AddRow(7, "published", "public").AddRow(8, "published", "private"))
+	mock.ExpectBegin()
+	mock.ExpectQuery("FROM know_post_search_rebuild_progress").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery("FROM know_post_search_rebuild").WillReturnRows(
 		sqlmock.NewRows([]string{"target_index"}).AddRow("replacement"))
 	mock.ExpectExec("SET next_attempt_at = NULL").WithArgs(7, 10).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 
 	var paths []string
 	client := newMockClient(func(req *http.Request) (*http.Response, error) {

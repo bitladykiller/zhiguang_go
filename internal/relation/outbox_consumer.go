@@ -14,8 +14,8 @@ type OutboxConsumer struct {
 	inner *outbox.Consumer
 }
 
-func NewOutboxConsumer(reader *kafka.Reader, processor *EventProcessor, logger *zap.Logger) *OutboxConsumer {
-	if reader == nil || processor == nil {
+func NewOutboxConsumer(reader kafka.ReaderConfig, processor *EventProcessor, logger *zap.Logger) *OutboxConsumer {
+	if processor == nil {
 		return nil
 	}
 	handler := &RelationRowHandler{Processor: processor}

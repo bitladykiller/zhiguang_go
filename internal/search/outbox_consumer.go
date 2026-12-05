@@ -28,7 +28,9 @@ func ReplayRowHandler(db *gorm.DB) outbox.RowHandler {
 		if err != nil || postID == 0 {
 			return err
 		}
-		return outbox.EnqueueKnowPostSearch(ctx, db, postID)
+		return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			return outbox.EnqueueKnowPostSearch(ctx, tx, postID)
+		})
 	})
 }
 
