@@ -18,7 +18,7 @@ func (s *CounterService) publishCounterEvent(ctx context.Context, event *Counter
 	}
 
 	if err := s.producer.Publish(ctx, event); err != nil {
-		recordCtx, cancel := context.WithTimeout(ctx, time.Second)
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if markErr := s.markDirty(recordCtx, event.EntityType, event.EntityID); markErr != nil {
 			s.logger.Warn("mark dirty after publish failed", zap.String("entityType", event.EntityType), zap.String("entityID", event.EntityID), zap.Error(markErr))
@@ -126,19 +126,8 @@ func (s *CounterService) nextMessageID() uint64 {
 	return s.messageIDGenerator.NextID()
 }
 
-// ReplayFailedMessages 补偿重放 pending 状态的失败消息。
-//
-// 流程：
-//  1. 查询 pending 状态的失败记录
-//  2. 对每条记录，从位图重建 SDS 快照并写回 Redis
-//  3. 根据重建结果更新记录状态为 "recovered" 或 "failed"
-//
-// 参数:
-//   - ctx: context.Context，上下文
-//   - limit: int，单次处理上限
-//
-// 返回值:
-//   - error: 查询失败时返回错误；单条重建失败不中断，只更新状态
+// ReplayFailedMessages 用位图重建待重试消息的计数快照。
+// 单条失败会更新记录状态，随后继续处理下一条。
 func (s *CounterService) ReplayFailedMessages(ctx context.Context, limit int) error {
 	if s == nil || s.failureRecorder == nil {
 		return nil

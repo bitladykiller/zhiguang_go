@@ -40,6 +40,9 @@ func (s *CounterService) toggle(ctx context.Context, userID uint64, entityType, 
 	bmKey := BitmapKey(metric, entityType, entityID, chunk)
 	zKey := likersZSetKey(metric, entityType, entityID)
 	now := time.Now().Unix()
+	if s.atomicCounts {
+		return s.toggleEngagement(ctx, entityType, entityID, metric, op, bmKey, zKey, offset, userID, now)
+	}
 
 	changed, err := s.redis.Eval(ctx, toggleLua,
 		[]string{bmKey, zKey},

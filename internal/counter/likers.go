@@ -122,8 +122,11 @@ func (s *CounterService) GetLikers(ctx context.Context, entityType string, entit
 	}
 
 	prefix := prefixLike
-	if metric == metricFavorite {
+	if metric == metricFavorite || metric == prefixFav {
 		prefix = prefixFav
+	}
+	if s.engagementDB != nil {
+		return s.durableLikers(ctx, EngagementTarget{entityType, strconv.FormatUint(entityID, 10), prefix}, cur, limit)
 	}
 
 	// 位图路径的游标只能续位图路径
@@ -161,18 +164,9 @@ func clampLikersLimit(limit int) int {
 	return limit
 }
 
-// readLikersByTime 从时间序 ZSet 读一页。返回 items==nil 表示索引不存在（调用方回退）。
-//
-// 续页定位分两级：
-//
-//  1. **rank 快路**：游标成员仍在 ZSet 时，ZREVRANK 拿全局排名后按排名区间取下一页——
-//     与并列规模完全无关。这是必须的：score 区间 + 固定并列冗余的方案在
-//     「海量同 score」下会失效——第 k 页要跳过 k×limit 个并列成员，而固定冗余
-//     只能覆盖十几个，翻几页后整页都是已见成员、被误判为翻尽提前终止。
-//     离线重建的历史数据 score 统一为 0，正是海量并列的现实来源。
-//  2. **score 慢路**：游标成员已被删（unlike）时 rank 不可得，退回
-//     包含式上界 + (score, member) 应用侧跳过；此时并列冗余仅需覆盖
-//     自然场景（同秒点赞十几人），足够。
+// readLikersByTime 读取时间索引的一页。返回 nil 列表表示索引缺失。
+// 游标仍在索引中时按排名续页，避免大量同分成员截断深页。
+// 游标已删除时按时间和成员过滤上一页已读项。
 func (s *CounterService) readLikersByTime(ctx context.Context, zkey string, cur likersCursor, limit int) ([]LikerItem, bool, error) {
 	if cur.byTime {
 		if items, hasMore, handled, err := s.readLikersByRank(ctx, zkey, cur, limit); handled {
@@ -505,17 +499,8 @@ func packLikerPage(zs []redis.Z, limit int) ([]LikerItem, bool, error) {
 	return items, hasMore, nil
 }
 
-// RebuildLikersTimeIndex 从位图离线重建某实体某指标的时间序索引。
-//
-// 用途：时间序 ZSet 随 toggle Lua 只对**新互动**生效；上线前的历史点赞
-// 只存在于位图，列表只能走回退路径（userID 序）。本方法全量扫描位图，
-// 把历史成员以 **score=0** 批量写入 ZSet——0 表示"时间不可考"，
-// 时间倒序下自然排在所有真实时间之后（最旧），语义诚实。
-//
-// 写入用 ZADD NX：绝不覆盖 toggle 已写入的真实时间戳（重建期间的新点赞优先）。
-// 深翻页遇到海量 score=0 并列由 rank 快路保证正确（见 readLikersByTime）。
-//
-// 幂等：可重复执行；返回本次新写入的成员数。
+// RebuildLikersTimeIndex 从旧位图补建时间索引，未知时间记为 0。
+// ZADD NX 保留并发点赞写入的真实时间。返回新增成员数。
 func (s *CounterService) RebuildLikersTimeIndex(ctx context.Context, entityType string, entityID uint64, metric string) (int64, error) {
 	prefix := prefixLike
 	if metric == metricFavorite || metric == prefixFav {

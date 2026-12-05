@@ -30,16 +30,8 @@ func NewUserCounter(svc *CounterService) *UserCounter {
 	return &UserCounter{svc: svc}
 }
 
-// FollowerCount 返回用户的粉丝数。
-//
-// 供扩散模块做「大 V」快速判定。计数缺失或 Redis 异常时返回 (0, false)，
-// 调用方据此走不依赖该计数的慢路径，而不是把缺失当成 0 粉丝。
-//
-// WHY 要显式返回 known 标志：
-//
-//	粉丝计数是 Redis 中的增量值，可能因消费失败、键过期或重建而缺失。
-//	若把「读不到」等同于「粉丝数为 0」，一个真实的大 V 会被判成普通作者，
-//	触发一次几十万粉丝的写扩散风暴。
+// FollowerCount 返回粉丝数及计数是否可用。
+// 缓存缺失或 Redis 故障时返回 (0, false)，扩散逻辑可据此回源。
 func (u *UserCounter) FollowerCount(ctx context.Context, userID uint64) (int64, bool) {
 	if u == nil || u.svc == nil || u.svc.redis == nil {
 		return 0, false
@@ -73,18 +65,8 @@ end
 return 0
 `)
 
-// ApplyFollowDeltaOnce 原子地「若首次见到 dedupeKey，则对关注双方计数 ±delta」。
-//
-// WHY 计数必须与去重标记在同一段 Lua 里：
-//
-//	HIncrBy 不幂等。若「落标」与「计数」分两次调用，进程在两者之间崩溃后
-//	重投会命中标记而跳过计数——关注数从此永久少一。原子合并后只有两种终态：
-//	「标记+计数都发生」或「都未发生」，重投在前者跳过、在后者重做，恰好各得其所。
-//
-// WHY 方法放在 counter 而不是调用方（relation）：
-//
-//	cnt:user:{id} 的键 schema 归 counter 所有。调用方若自拼键名，
-//	等于把本模块的存储布局复制了一份出去——布局演进时必然漏改。
+// ApplyFollowDeltaOnce 将去重标记和双方计数更新放在同一段 Lua 中。
+// 消息重投时，已处理的去重键会跳过计数更新。
 func (u *UserCounter) ApplyFollowDeltaOnce(ctx context.Context, dedupeKey string, ttl time.Duration, fromUserID, toUserID uint64, delta int64) (first bool, err error) {
 	if u == nil || u.svc == nil || u.svc.redis == nil {
 		return false, nil

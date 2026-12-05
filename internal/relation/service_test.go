@@ -2,15 +2,15 @@ package relation
 
 import (
 	"context"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+
 	"github.com/alicebob/miniredis/v2"
-	"github.com/coocood/freecache"
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 type stubIDGen struct {
@@ -35,23 +35,19 @@ func startTestRedis(t *testing.T) (*redis.Client, func()) {
 
 func newTestService(rdb *redis.Client) *RelationService {
 	return &RelationService{
-		redis:         rdb,
-		l1:            freecache.NewCache(1024 * 1024),
-		idGen:         &stubIDGen{next: 1000},
-		logger:        zapL(),
-		bigVThreshold: int64(bigVThreshold),
+		redis:  rdb,
+		idGen:  &stubIDGen{next: 1000},
+		logger: zapL(),
 	}
 }
 
-func newTestServiceWithDB(rdb *redis.Client, db *sqlx.DB) *RelationService {
+func newTestServiceWithDB(rdb *redis.Client, db *gorm.DB) *RelationService {
 	return &RelationService{
-		db:            db,
-		redis:         rdb,
-		repo:          NewRelationRepository(db),
-		l1:            freecache.NewCache(1024 * 1024),
-		idGen:         &stubIDGen{next: 1000},
-		logger:        zapL(),
-		bigVThreshold: int64(bigVThreshold),
+		db:     db,
+		redis:  rdb,
+		repo:   NewRelationRepository(db),
+		idGen:  &stubIDGen{next: 1000},
+		logger: zapL(),
 	}
 }
 
@@ -71,9 +67,6 @@ func TestNewRelationService_CreatesInstance(t *testing.T) {
 	if svc.redis == nil {
 		t.Fatal("expected redis client to be set")
 	}
-	if svc.l1 == nil {
-		t.Fatal("expected l1 cache to be set")
-	}
 	if svc.idGen == nil {
 		t.Fatal("expected id generator to be set")
 	}
@@ -82,51 +75,8 @@ func TestNewRelationService_CreatesInstance(t *testing.T) {
 func TestZsetKey(t *testing.T) {
 	svc := newTestService(nil)
 	key := svc.zsetKey("following", 1001)
-	if key != "z:following:1001" {
+	if key != "relation:snapshot:following:1001" {
 		t.Fatalf("unexpected zset key: %s", key)
-	}
-}
-
-func TestL1KeyStr(t *testing.T) {
-	svc := newTestService(nil)
-	key := svc.l1KeyStr("followers", 1001)
-	if key != "l1:followers:1001" {
-		t.Fatalf("unexpected l1 key: %s", key)
-	}
-}
-
-func TestToLongList(t *testing.T) {
-	svc := newTestService(nil)
-	ids := svc.toLongList("1001,1002,1003")
-	if len(ids) != 3 {
-		t.Fatalf("expected 3 ids, got %d", len(ids))
-	}
-	if ids[0] != 1001 || ids[1] != 1002 || ids[2] != 1003 {
-		t.Fatalf("unexpected ids: %v", ids)
-	}
-}
-
-func TestToLongList_Empty(t *testing.T) {
-	svc := newTestService(nil)
-	ids := svc.toLongList("")
-	if len(ids) != 0 {
-		t.Fatalf("expected 0 ids, got %d", len(ids))
-	}
-}
-
-func TestToLongList_WithSpaces(t *testing.T) {
-	svc := newTestService(nil)
-	ids := svc.toLongList(" 1001 , 1002 , 1003 ")
-	if len(ids) != 3 || ids[0] != 1001 || ids[1] != 1002 || ids[2] != 1003 {
-		t.Fatalf("unexpected ids with spaces: %v", ids)
-	}
-}
-
-func TestToLongList_InvalidEntry(t *testing.T) {
-	svc := newTestService(nil)
-	ids := svc.toLongList("1001,abc,1003")
-	if len(ids) != 2 || ids[0] != 1001 || ids[1] != 1003 {
-		t.Fatalf("expected 2 valid ids, got %v", ids)
 	}
 }
 
@@ -157,49 +107,12 @@ func TestToIDList_AllInvalid(t *testing.T) {
 	}
 }
 
-func TestIsBigV_False(t *testing.T) {
-	rdb, shutdown := startTestRedis(t)
-	defer shutdown()
-
-	svc := newTestService(rdb)
-	if svc.isBigV(context.Background(), 1) {
-		t.Fatal("expected not big V for empty cache")
-	}
-}
-
-func TestIsBigV_True(t *testing.T) {
-	rdb, shutdown := startTestRedis(t)
-	defer shutdown()
-
-	svc := newTestService(rdb)
-	zkey := svc.zsetKey("followers", 1)
-	members := make([]redis.Z, bigVThreshold)
-	for i := 0; i < bigVThreshold; i++ {
-		members[i] = redis.Z{Score: float64(i), Member: string(rune(i))}
-	}
-	svc.redis.ZAdd(context.Background(), zkey, members...)
-
-	if !svc.isBigV(context.Background(), 1) {
-		t.Fatal("expected big V after adding threshold members")
-	}
-}
-
-func TestIsBigV_RedisError(t *testing.T) {
-	rdb, shutdown := startTestRedis(t)
-	defer shutdown()
-
-	svc := newTestService(rdb)
-	if svc.isBigV(context.Background(), 1) {
-		t.Fatal("expected false when zset does not exist")
-	}
-}
-
 func TestCacheEndReached(t *testing.T) {
 	rdb, shutdown := startTestRedis(t)
 	defer shutdown()
 
 	svc := newTestService(rdb)
-	zsetKey := "z:following:999"
+	zsetKey := "relation:snapshot:following:999"
 
 	reached := svc.cacheEndReached(context.Background(), zsetKey, 0)
 	if !reached {
@@ -223,12 +136,12 @@ func TestCacheEndReached_RedisError(t *testing.T) {
 
 	svc := newTestService(rdb)
 
-	reached := svc.cacheEndReached(context.Background(), "z:following:nonexistent", 0)
+	reached := svc.cacheEndReached(context.Background(), "relation:snapshot:following:nonexistent", 0)
 	if !reached {
 		t.Fatal("expected true when zset is empty and offset is 0 (empty cache = end reached)")
 	}
 
-	reached2 := svc.cacheEndReached(context.Background(), "z:following:nonexistent", 100)
+	reached2 := svc.cacheEndReached(context.Background(), "relation:snapshot:following:nonexistent", 100)
 	if !reached2 {
 		t.Fatal("expected true when zset is empty and offset is 100")
 	}
@@ -433,10 +346,6 @@ func TestGetListWithCursor_LegacyNumericCursor(t *testing.T) {
 	}
 }
 
-func TestGetListWithOffset_L1CacheHit(t *testing.T) {
-	t.Skip("requires db connection for ensureListCacheWarm")
-}
-
 func TestGetListWithOffset_EmptyCache_NoData(t *testing.T) {
 	t.Skip("requires db connection for ensureListCacheWarm")
 }
@@ -451,11 +360,6 @@ func TestFollow_WithRateLimit(t *testing.T) {
 
 func TestFollow_MultipleCalls_RateLimited(t *testing.T) {
 	t.Skip("requires db connection for outbox pattern")
-}
-
-func TestFillL1_NilRepo_Noop(t *testing.T) {
-	svc := newTestService(nil)
-	svc.fillL1(context.Background(), "following", 1)
 }
 
 func TestFollowing_NilRedis_ReturnsEmpty(t *testing.T) {

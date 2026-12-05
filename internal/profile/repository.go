@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/jmoiron/sqlx"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/model"
 )
@@ -23,27 +23,27 @@ var profileUpdateFields = map[string]string{
 
 // Repository 封装资料领域的数据访问逻辑。
 type Repository struct {
-	db sqlx.ExtContext
+	db *gorm.DB
 }
 
 // NewProfileRepository 创建资料数据访问仓库。
-func NewProfileRepository(db sqlx.ExtContext) *Repository {
+func NewProfileRepository(db *gorm.DB) *Repository {
 	return &Repository{db: db}
 }
 
-// WithDB 克隆绑定到指定 sqlx 句柄的新仓储实例，用于事务上下文。
-func (r *Repository) WithDB(db sqlx.ExtContext) *Repository {
+// WithDB binds a repository to the supplied database or transaction.
+func (r *Repository) WithDB(db *gorm.DB) *Repository {
 	return &Repository{db: db}
 }
 
 // FindByID 根据用户 ID 查询用户公开资料。
 func (r *Repository) FindByID(ctx context.Context, id uint64) (*UserProfile, error) {
 	var row model.User
-	if err := sqlx.GetContext(ctx, r.db, &row, `
+	if err := r.db.WithContext(ctx).Raw(`
 	SELECT id, phone, email, nickname, avatar, bio, zg_id, gender, birthday, school, tags_json, created_at, updated_at
 	FROM users
 	WHERE id = ?
-	`, id); err != nil {
+	`, id).Take(&row).Error; err != nil {
 		return nil, err
 	}
 	return toUserProfile(&row), nil
@@ -58,7 +58,7 @@ func (r *Repository) Update(ctx context.Context, id uint64, req *ProfilePatchReq
 
 	args = append(args, id)
 	query := "UPDATE users SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-	_, err := r.db.ExecContext(ctx, query, args...)
+	err := r.db.WithContext(ctx).Exec(query, args...).Error
 	return err
 }
 

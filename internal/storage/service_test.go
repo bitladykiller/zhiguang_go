@@ -1,230 +1,96 @@
 package storage
 
 import (
-	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/zhiguang/app/pkg/config"
 )
 
-// --- GenerateObjectKey ---
-
-func TestGenerateObjectKey_WithFolder(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{Folder: "images"}}
-	key := svc.GenerateObjectKey("custom", "photo.jpg")
-	if len(key) < 10 {
-		t.Errorf("key too short: %q", key)
-	}
+func testS3Config(endpoint string) config.S3Config {
+	return config.S3Config{Endpoint: endpoint, AccessKeyID: "zg-local-test", AccessKeySecret: "zg-local-test-password", Bucket: "zhiguang-media", PathStyle: true}
 }
 
-func TestGenerateObjectKey_EmptyFolder(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{Folder: ""}}
-	key := svc.GenerateObjectKey("", "photo.jpg")
-	if len(key) < 10 {
-		t.Errorf("key too short: %q", key)
-	}
-}
-
-func TestGenerateObjectKey_ConfigFolder(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{Folder: "myfolder"}}
-	key := svc.GenerateObjectKey("", "photo.jpg")
-	if len(key) < 10 {
-		t.Errorf("key too short: %q", key)
-	}
-}
-
-func TestGenerateObjectKey_Format(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{Folder: "uploads"}}
-	key := svc.GenerateObjectKey("uploads", "photo.jpg")
-	if len(key) <= len("uploads/")+1+len("_photo.jpg") {
-		t.Errorf("unexpected key format: %q", key)
-	}
-}
-
-func TestGenerateObjectKey_Unique(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{Folder: "test"}}
-	key1 := svc.GenerateObjectKey("test", "file.jpg")
-	key2 := svc.GenerateObjectKey("test", "file.jpg")
-	if key1 == key2 {
-		t.Error("expected unique keys for same input")
-	}
-}
-
-// --- PublicURL ---
-
-func TestPublicURL_WithCustomDomain(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{PublicDomain: "media.example.com"}}
-	url := svc.PublicURL("images/photo.jpg")
-	want := "https://media.example.com/images/photo.jpg"
-	if url != want {
-		t.Errorf("got %q, want %q", url, want)
-	}
-}
-
-func TestPublicURL_WithCustomDomainTrailingSlash(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{PublicDomain: "media.example.com/"}}
-	url := svc.PublicURL("photo.jpg")
-	want := "https://media.example.com/photo.jpg"
-	if url != want {
-		t.Errorf("got %q, want %q", url, want)
-	}
-}
-
-func TestPublicURL_WithoutCustomDomain(t *testing.T) {
-	svc := &OssStorageService{
-		cfg: &config.OssConfig{
-			Bucket:   "my-bucket",
-			Endpoint: "oss-cn-hangzhou.aliyuncs.com",
-		},
-	}
-	url := svc.PublicURL("a/b.jpg")
-	want := "https://my-bucket.oss-cn-hangzhou.aliyuncs.com/a/b.jpg"
-	if url != want {
-		t.Errorf("got %q, want %q", url, want)
-	}
-}
-
-func TestPublicURL_EmptyConfig(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{}}
-	url := svc.PublicURL("test.jpg")
-	if url == "" {
-		t.Error("expected non-empty URL")
-	}
-}
-
-// --- PresignExpiry ---
-
-func TestPresignExpiry_Default(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{}}
-	expiry := svc.PresignExpiry()
-	if expiry != 10*time.Minute {
-		t.Errorf("got %v, want 10m", expiry)
-	}
-}
-
-func TestPresignExpiry_Configured(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{PresignExpiryMs: 300_000}}
-	expiry := svc.PresignExpiry()
-	if expiry != 5*time.Minute {
-		t.Errorf("got %v, want 5m", expiry)
-	}
-}
-
-func TestPresignExpiry_Zero(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{PresignExpiryMs: 0}}
-	expiry := svc.PresignExpiry()
-	if expiry != 10*time.Minute {
-		t.Errorf("got %v, want 10m", expiry)
-	}
-}
-
-func TestPresignExpiry_LargeValue(t *testing.T) {
-	svc := &OssStorageService{cfg: &config.OssConfig{PresignExpiryMs: 3_600_000}}
-	expiry := svc.PresignExpiry()
-	if expiry != time.Hour {
-		t.Errorf("got %v, want 1h", expiry)
-	}
-}
-
-// --- NewOssStorageService ---
-
-func TestNewOssStorageService_InvalidEndpoint(t *testing.T) {
-	cfg := &config.OssConfig{
-		Endpoint:        "",
-		AccessKeyID:     "test",
-		AccessKeySecret: "test",
-		Bucket:          "bucket",
-	}
-	_, err := NewOssStorageService(cfg)
-	if err == nil {
-		// OSS SDK may not validate endpoint eagerly on some platforms
-		t.Log("OSS SDK accepted empty endpoint (may fail later)")
-	}
-}
-
-func TestNewOssStorageService_NilConfig(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Log("nil config does not panic (valid)")
-		}
-	}()
-	_, err := NewOssStorageService(nil)
+func TestS3PresignUsesBrowserOriginAndSignedHeaders(t *testing.T) {
+	svc, err := NewS3Storage(testS3Config("http://localhost:9000"))
 	if err != nil {
-		// expected: nil dereference or error
+		t.Fatal(err)
+	}
+	key := svc.GenerateObjectKey(42, "files", "封面 1.png")
+	if !ownsObject(42, key) || ownsObject(43, key) || ownsObject(42, "users/42/../43/a.png") || key == svc.GenerateObjectKey(42, "files", "封面 1.png") {
+		t.Fatalf("unexpected ownership or uniqueness for %q", key)
+	}
+	signed, err := svc.PresignUpload(t.Context(), key, "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Host != "localhost:9000" || u.Path != "/zhiguang-media/"+key || u.Query().Get("X-Amz-SignedHeaders") != "content-type;host" {
+		t.Fatalf("unexpected signed URL %s", signed)
 	}
 }
 
-// --- interface compliance ---
-
-func TestOssStorageImplementsInterface(t *testing.T) {
-	var _ ObjectStorage = (*OssStorageService)(nil)
-}
-
-func TestStorageServiceInterface_IsObjectStorage(t *testing.T) {
-	var svc StorageServiceInterface = nil
-	_ = svc
-}
-
-// --- OssConfig defaults ---
-
-func TestOssConfig_Defaults(t *testing.T) {
-	cfg := &config.OssConfig{}
-	if cfg.Folder != "" || cfg.PublicDomain != "" || cfg.PresignExpiryMs != 0 {
-		t.Error("expected zero values in empty OssConfig")
+func TestMinIOSignedUploadAndDownload(t *testing.T) {
+	endpoint := os.Getenv("ZG_MINIO_TEST_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("requires an isolated MinIO with zhiguang-media bucket")
 	}
-}
-
-// --- error path tests (nil bucket) ---
-
-func TestGeneratePresignedPutURL_NilBucket(t *testing.T) {
-	svc := &OssStorageService{}
-	defer func() {
-		if r := recover(); r != nil {
-			t.Log("recovered from nil bucket panic as expected")
+	svc, err := NewS3Storage(testS3Config(endpoint))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	key := svc.GenerateObjectKey(42, "files", "sample.pdf")
+	upload, err := svc.PresignUpload(t.Context(), key, "application/pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, attempt := range []struct {
+		mediaType string
+		want      int
+	}{{"text/plain", 403}, {"application/pdf", 200}} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPut, upload, strings.NewReader("example file"))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	_, err := svc.GeneratePresignedPutURL("key", time.Minute)
-	if err == nil {
-		t.Fatal("expected error for nil bucket")
-	}
-}
-
-func TestGeneratePresignedGetURL_NilBucket_Removed(t *testing.T) {
-	// 该方法已删除，此测试保留占位
-	t.Log("GeneratePresignedGetURL was removed as dead code")
-}
-
-func TestGetObjectMeta_NilBucket_Removed(t *testing.T) {
-	// 该方法已删除，此测试保留占位
-	t.Log("GetObjectMeta was removed as dead code")
-}
-
-// --- PublicURL nil config ---
-
-func TestPublicURL_NilConfig(t *testing.T) {
-	svc := &OssStorageService{}
-	defer func() {
-		if r := recover(); r != nil {
-			t.Log("recovered from nil config panic as expected")
+		req.Header.Set("Content-Type", attempt.mediaType)
+		req.Header.Set("Origin", "http://localhost")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	url := svc.PublicURL("test.jpg")
-	if url == "" {
-		t.Error("expected non-empty URL")
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != attempt.want {
+			t.Fatalf("put %d: %s (%v)", resp.StatusCode, body, readErr)
+		}
 	}
-}
-
-// --- helper types ---
-
-var errOSSFailure = errors.New("oss sdk failure")
-
-type failingBucket struct{}
-
-func (b *failingBucket) SignURL(objectKey string, method int, expires int64) (string, error) {
-	return "", errOSSFailure
-}
-
-func (b *failingBucket) GetObjectDetailedMeta(objectKey string) (interface{}, error) {
-	return nil, errOSSFailure
+	download, err := svc.PresignDownload(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _ := url.Parse(download)
+	public.RawQuery = ""
+	for _, attempt := range []struct {
+		url  string
+		want int
+	}{{public.String(), 403}, {download, 200}} {
+		resp, err := client.Get(attempt.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != attempt.want || (attempt.want == 200 && string(body) != "example file") {
+			t.Fatalf("download %d: %s (%v)", resp.StatusCode, body, readErr)
+		}
+	}
 }

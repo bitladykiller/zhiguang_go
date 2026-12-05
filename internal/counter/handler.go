@@ -2,6 +2,7 @@ package counter
 
 import (
 	"context"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -41,7 +42,12 @@ type CounterServiceInterface interface {
 
 // CounterHandler 暴露计数器模块的 HTTP 接口。
 type CounterHandler struct {
-	svc CounterServiceInterface
+	svc      CounterServiceInterface
+	producer *EngagementProducer
+}
+
+func NewEngagementHandler(svc CounterServiceInterface, producer *EngagementProducer) *CounterHandler {
+	return &CounterHandler{svc: svc, producer: producer}
 }
 
 // NewCounterHandler 创建 CounterHandler 实例。
@@ -69,83 +75,31 @@ func (h *CounterHandler) RegisterRoutes(r *gin.RouterGroup) {
 	}
 }
 
-// Like 处理 POST /counter/like 请求。
-//
-// 功能：
-//
-//	为当前认证用户对指定实体打开点赞状态。
-//
-// 请求体（JSON）：
-//   - entity_type: string, 必须 — 实体类型
-//   - entity_id:   string, 必须 — 实体 ID
-//
-// 响应：
-//   - 成功 200: {"code": 200, "message": "ok", "data": {"success": true, "changed": bool}}
-//     changed=true 表示状态从未点赞变为已点赞；changed=false 表示重复点赞（已存在相同状态）
-//   - 401: 未提供或无效的 Authorization Header
-//   - 400: 请求体格式错误
-//   - 500: 服务端错误（Redis 操作失败）
-//
-// 权限：要求登录（需先经过 AuthMiddleware 鉴权）
+// Like 为当前用户设置点赞状态。Kafka 受理成功时返回 202。
 func (h *CounterHandler) Like(c *gin.Context) {
-	h.handleToggle(c, h.svc.Like)
+	h.handleToggle(c, h.svc.Like, "like", true)
 }
 
-// Unlike 处理 POST /counter/unlike 请求。
-//
-// 功能：
-//
-//	为当前认证用户取消对指定实体的点赞状态。
-//
-// 请求体与响应格式同 Like 接口，但操作方向相反。
-//
-//	changed=true 表示状态从已点赞变为未点赞。
-//
-// 权限：要求登录。
+// Unlike 为当前用户取消点赞。
 func (h *CounterHandler) Unlike(c *gin.Context) {
-	h.handleToggle(c, h.svc.Unlike)
+	h.handleToggle(c, h.svc.Unlike, "like", false)
 }
 
-// Fav 处理 POST /counter/fav 请求。
-//
-// 功能：
-//
-//	为当前认证用户对指定实体打开收藏状态。
-//
-// 请求体与响应格式同 Like 接口。
-//
-//	changed=true 表示状态从未收藏变为已收藏。
-//
-// 权限：要求登录。
+// Fav 为当前用户设置收藏状态。
 func (h *CounterHandler) Fav(c *gin.Context) {
-	h.handleToggle(c, h.svc.Fav)
+	h.handleToggle(c, h.svc.Fav, "fav", true)
 }
 
-// Unfav 处理 POST /counter/unfav 请求。
-//
-// 功能：
-//
-//	为当前认证用户取消对指定实体的收藏状态。
-//
-// 请求体与响应格式同 Like 接口，但操作方向相反。
-//
-//	changed=true 表示状态从已收藏变为未收藏。
-//
-// 权限：要求登录。
+// Unfav 为当前用户取消收藏。
 func (h *CounterHandler) Unfav(c *gin.Context) {
-	h.handleToggle(c, h.svc.Unfav)
+	h.handleToggle(c, h.svc.Unfav, "fav", false)
 }
 
-// handleToggle 统一处理 Like/Unlike/Fav/Unfav 四个 toggle 接口的通用逻辑。
-//
-// 抽取原因：
-//
-//	四个接口的鉴权、参数绑定、错误处理和响应格式完全相同，
-//	唯一不同的是调用的 service 方法。抽取后消除重复代码，
-//	同时保持每个接口的文档注释清晰。
+// handleToggle 校验请求并提交互动命令，旧版服务直接返回状态是否变化。
 func (h *CounterHandler) handleToggle(
 	c *gin.Context,
 	toggleFn func(ctx context.Context, userID uint64, entityType, entityID string) (bool, error),
+	metric string, active bool,
 ) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -157,6 +111,19 @@ func (h *CounterHandler) handleToggle(
 		response.Error(c, errcode.ErrBadRequest.WithMsg("invalid request"))
 		return
 	}
+	if h.producer != nil {
+		id, err := h.producer.Submit(c.Request.Context(), userID, req, metric, active)
+		if err != nil {
+			middleware.RecordError(c, err)
+			response.Error(c, httputil.ToAppError(err))
+			return
+		}
+		c.JSON(http.StatusAccepted, response.APIResponse[gin.H]{
+			Code: 0, Message: response.ResponseMessageSuccess,
+			Data: gin.H{"success": true, "accepted": true, "operation_id": id},
+		})
+		return
+	}
 	changed, err := toggleFn(c.Request.Context(), userID, req.EntityType, req.EntityID)
 	if err != nil {
 		middleware.RecordError(c, err)
@@ -166,33 +133,7 @@ func (h *CounterHandler) handleToggle(
 	response.Success(c, gin.H{"success": true, "changed": changed})
 }
 
-// GetCounts 处理 GET /counter/counts 请求。
-//
-// 功能：
-//
-//	返回指定实体的点赞数和收藏数（以及其他请求的计数值）。
-//
-// 查询参数说明：
-//   - entity_type: string, 必须 — 实体类型
-//   - entity_id:   string, 必须 — 实体 ID
-//   - metrics:     string, 可选 — 逗号分隔的指标名称列表，默认 "like,fav"
-//
-// 响应格式：
-//
-//	成功 200: {"code": 200, "message": "ok", "data": {"like": 42, "fav": 10}}
-//
-// 函数调用说明：
-//   - c.Query("name"): Gin 中获取单个 URL 查询参数
-//   - c.DefaultQuery("name", "default"): 类似 Query，但参数缺失时返回默认值
-//   - strings.Split(str, ","): 标准库字符串分割，将 "like,fav" 转为 ["like", "fav"]
-//
-// 边界情况：
-//   - entity_type 或 entity_id 为空 → 返回 400 错误
-//   - metrics 参数缺失 → 按默认值 "like,fav" 查询
-//   - 传入无效的指标名称 → 在响应中被忽略（不会报错）
-//   - SDS 重建失败 → 对应计数值返回 0（静默降级）
-//
-// 权限：不要求登录（公开接口）
+// GetCounts 返回实体的聚合计数，默认查询点赞和收藏。
 func (h *CounterHandler) GetCounts(c *gin.Context) {
 	entityType := c.Query("entity_type")
 	entityID := c.Query("entity_id")
@@ -213,33 +154,8 @@ func (h *CounterHandler) GetCounts(c *gin.Context) {
 	response.Success(c, gin.H{"data": counts})
 }
 
-// Status 处理 GET /counter/status 请求。
-//
-// 功能：
-//
-//	返回当前登录用户对指定实体的点赞和收藏状态（是否已点/已收）。
-//	这是一个用户维度的查询接口，与 GetCounts 的实体总维度不同。
-//
-// 查询参数说明：
-//   - entity_type: string, 必须 — 实体类型
-//   - entity_id:   string, 必须 — 实体 ID
-//
-// 响应格式：
-//
-//	成功 200: {"code": 200, "message": "ok", "data": {"is_liked": true, "is_faved": false}}
-//
-// 函数调用说明：
-//   - h.svc.IsLiked() / h.svc.IsFaved():
-//     直接读取 Redis 位图（GETBIT），不走 SDS 缓存。
-//     保证状态读的是最新的位图值，具有强实时性。
-//   - 返回值中的错误被静默忽略（_ 接收），
-//     即使 Redis 临时不可用也返回 false 而非 500 错误。
-//
-// 边界情况：
-//   - entity_type 或 entity_id 为空 → 返回 400 错误
-//   - Redis 操作失败 → is_liked 和 is_faved 均为 false（乐观降级）
-//
-// 权限：要求登录（需要知道当前用户是谁）
+// Status 返回当前用户对实体的点赞和收藏状态。
+// 旧版位图读失败时，响应带 degraded 标志。
 func (h *CounterHandler) Status(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -253,6 +169,16 @@ func (h *CounterHandler) Status(c *gin.Context) {
 		return
 	}
 
+	if h.producer != nil {
+		liked, faved, err := h.svc.IsLikedAndFaved(c.Request.Context(), userID, entityType, entityID)
+		if err != nil {
+			middleware.RecordError(c, err)
+			response.Error(c, httputil.ToAppError(err))
+			return
+		}
+		response.Success(c, gin.H{"is_liked": liked, "is_faved": faved})
+		return
+	}
 	liked, likedErr := h.svc.IsLiked(c.Request.Context(), userID, entityType, entityID)
 	faved, favedErr := h.svc.IsFaved(c.Request.Context(), userID, entityType, entityID)
 
@@ -263,18 +189,7 @@ func (h *CounterHandler) Status(c *gin.Context) {
 	response.Success(c, resp)
 }
 
-// GetLikers 处理 GET /counter/likers 请求。
-//
-// 功能：返回指定实体的点赞/收藏用户列表（分页）。
-//
-// 查询参数：
-//   - entity_type: string, 必须 — 实体类型
-//   - entity_id:   uint64, 必须 — 实体 ID
-//   - metric:      string, "like"|"favorite"，默认 "like"
-//   - cursor:      string, 不透明复合游标（t:{ts}:{uid} 时间序 / u:{uid} 位图回退序），空为第一页
-//   - limit:       int, 每页数量，默认 20，最大 50
-//
-// 权限：要求登录
+// GetLikers 按不透明游标分页返回点赞或收藏用户。
 func (h *CounterHandler) GetLikers(c *gin.Context) {
 	_, ok := middleware.GetUserID(c)
 	if !ok {

@@ -49,9 +49,6 @@ func TestHTTPStatusFromCode(t *testing.T) {
 		{ErrCodeInvalidCredentials, http.StatusUnauthorized},
 		{ErrCodeRefreshTokenInvalid, http.StatusUnauthorized},
 		{ErrCodeTermsNotAccepted, http.StatusBadRequest},
-		{ErrCodeVerificationNotFound, http.StatusNotFound},
-		{ErrCodeVerificationMismatch, http.StatusBadRequest},
-		{ErrCodeVerificationTooManyAttempts, http.StatusTooManyRequests},
 	}
 	for _, tt := range tests {
 		got := HTTPStatusFromCode(tt.code)
@@ -80,8 +77,7 @@ func TestPredefinedErrors_NonNil(t *testing.T) {
 		ErrBadRequest, ErrUnauthorized, ErrForbidden, ErrNotFound,
 		ErrInternal, ErrConflict, ErrTooManyRequests, ErrServiceUnavailable,
 		ErrIdentifierExists, ErrIdentifierNotFound, ErrInvalidCredentials,
-		ErrRefreshTokenInvalid, ErrTermsNotAccepted, ErrVerificationNotFound,
-		ErrVerificationMismatch, ErrVerificationTooManyAttempts,
+		ErrRefreshTokenInvalid, ErrTermsNotAccepted,
 	}
 	for _, e := range errs {
 		if e == nil {

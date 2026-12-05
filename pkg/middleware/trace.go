@@ -17,30 +17,8 @@ const TraceIDHeader = "X-Trace-ID"
 // contextKeyTraceID 是 Gin 上下文中存储 trace id 的键。
 const contextKeyTraceID = "trace_id"
 
-// TraceMiddleware 为每个请求注入 trace id，并设置请求超时。
-//
-// 功能：
-//  1. 从请求头 X-Trace-ID 提取上游传入的 trace id，若无则生成新的 UUID。
-//  2. 将 trace id 写入 Gin 上下文（供 handler 和日志使用）。
-//  3. 将 trace id 通过 X-Trace-ID 响应头返回给客户端。
-//  4. 创建带超时的 context，替换 c.Request.Context()。
-//
-// 参数：
-//   - timeout: 请求超时时间。<=0 时不设置超时（依赖 Gin 自身超时控制）。
-//
-// 返回值：
-//   - gin.HandlerFunc: 中间件函数
-//
-// 设计决策：
-//
-//	使用 google/uuid 而非 crypto/rand 生成 trace id，因为 UUID 更标准、
-//	可读性更好，且性能足够。
-//
-//	将 trace id 写入响应头 X-Trace-ID，方便客户端在出错时提供该 ID 用于排查。
-//
-// 使用方式：
-//
-//	r.Use(middleware.TraceMiddleware(30 * time.Second))
+// TraceMiddleware 沿用或生成请求追踪 ID，并写入响应头和请求上下文。
+// timeout 为正数时为请求上下文加截止时间。
 func TraceMiddleware(timeout time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 提取或生成 trace id

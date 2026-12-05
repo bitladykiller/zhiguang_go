@@ -8,6 +8,7 @@ package outbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -54,7 +55,7 @@ func (f RowHandlerFunc) HandleRow(ctx context.Context, row Row) error {
 
 // FailedMessageRecorder 抽象死信记录能力，用于持久化处理失败的消息供排障和补偿使用。
 type FailedMessageRecorder interface {
-	Create(ctx context.Context, topic string, messageKey string, payload []byte, cause error) error
+	Record(ctx context.Context, group string, msg kafka.Message, cause error) error
 }
 
 // Consumer 是 outbox 消费端的通用框架。
@@ -72,12 +73,19 @@ type FailedMessageRecorder interface {
 //	consumer.SetFailedMessageRecorder(recorder)
 //	go consumer.Start(ctx)
 type Consumer struct {
-	reader          *kafka.Reader
+	reader          messageReader
+	group           string
 	handler         RowHandler
 	logger          *zap.Logger
 	failureRecorder FailedMessageRecorder
 	maxRetries      int
 	retryDelay      time.Duration
+}
+
+type messageReader interface {
+	FetchMessage(context.Context) (kafka.Message, error)
+	CommitMessages(context.Context, ...kafka.Message) error
+	Close() error
 }
 
 // NewConsumer 创建 outbox 消费者实例。
@@ -97,6 +105,7 @@ func NewConsumer(reader *kafka.Reader, handler RowHandler, logger *zap.Logger) *
 	}
 	return &Consumer{
 		reader:     reader,
+		group:      reader.Config().GroupID,
 		handler:    handler,
 		logger:     logger,
 		maxRetries: 3,
@@ -109,16 +118,16 @@ func (c *Consumer) SetFailedMessageRecorder(recorder FailedMessageRecorder) {
 	c.failureRecorder = recorder
 }
 
-// Start 启动消费循环，阻塞直到 ctx 取消。
-//
-// 消费流程：
-//  1. FetchMessage 拉取消息
-//  2. 解析 CanalEnvelope JSON
-//  3. 提取 outbox 行（过滤非 outbox 表、非 INSERT/UPDATE 的变更）
-//  4. 逐行调用 handler.HandleRow
-//  5. 全部行处理成功后 CommitMessages
-//  6. 如果处理失败，重试最多 3 次；耗尽后将消息写入死信记录并 CommitMessages 跳过
-//  7. 任何步骤失败都等待 1 秒后重试
+// ReplayDeadLetter reuses the consumer's row-processing path without joining Kafka.
+func ReplayDeadLetter(ctx context.Context, repo *DeadLetterRepository, group, topic string, partition int, offset int64, handler RowHandler) error {
+	if repo == nil || handler == nil {
+		return errors.New("outbox replay requires a repository and handler")
+	}
+	c := &Consumer{handler: handler}
+	return repo.Replay(ctx, group, topic, partition, offset, c.handleMessage)
+}
+
+// Start 消费到取消为止，仅提交已处理或已持久化到死信的消息。
 func (c *Consumer) Start(ctx context.Context) {
 	if c == nil {
 		return
@@ -138,25 +147,43 @@ func (c *Consumer) Start(ctx context.Context) {
 			continue
 		}
 
-		if err := c.handleMessageWithRetry(ctx, msg); err != nil {
-			c.logger.Warn("process outbox kafka message exhausted retries, will skip",
+		if cause := c.handleMessageWithRetry(ctx, msg); cause != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			c.logger.Warn("outbox message exhausted processing attempts",
 				zap.String("topic", msg.Topic),
 				zap.Int("partition", msg.Partition),
 				zap.Int64("offset", msg.Offset),
-				zap.String("key", string(msg.Key)),
-				zap.Error(err),
+				zap.Error(cause),
 			)
-			c.recordFailedMessage(ctx, msg, err)
-			if err := c.reader.CommitMessages(ctx, msg); err != nil {
-				c.logWarn("commit skipped outbox kafka message failed", err)
+			if !c.retryUntilDone(ctx, "persist outbox dead letter", func() error {
+				return c.recordFailedMessage(ctx, msg, cause)
+			}) {
+				return
 			}
-			continue
 		}
 
-		if err := c.reader.CommitMessages(ctx, msg); err != nil {
-			c.logWarn("commit outbox kafka message failed", err)
+		if !c.retryUntilDone(ctx, "commit outbox kafka message", func() error {
+			return c.reader.CommitMessages(ctx, msg)
+		}) {
+			return
 		}
 	}
+}
+
+func (c *Consumer) retryUntilDone(ctx context.Context, op string, action func() error) bool {
+	for ctx.Err() == nil {
+		err := action()
+		if err == nil {
+			return true
+		}
+		c.logWarn(op, err)
+		if !contextutil.Sleep(ctx, c.retryDelay) {
+			break
+		}
+	}
+	return false
 }
 
 // handleMessageWithRetry 对一条消息的重试包装，最多重试 c.maxRetries 次。
@@ -178,15 +205,13 @@ func (c *Consumer) handleMessageWithRetry(ctx context.Context, msg kafka.Message
 }
 
 // recordFailedMessage 将失败消息写入死信记录。
-func (c *Consumer) recordFailedMessage(ctx context.Context, msg kafka.Message, cause error) {
+func (c *Consumer) recordFailedMessage(ctx context.Context, msg kafka.Message, cause error) error {
 	if c.failureRecorder == nil {
-		return
+		return errors.New("outbox dead letter repository not configured")
 	}
 	pubCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := c.failureRecorder.Create(pubCtx, CanalOutboxTopic, "", msg.Value, cause); err != nil {
-		c.logger.Warn("record failed outbox message failed", zap.Error(err))
-	}
+	return c.failureRecorder.Record(pubCtx, c.group, msg, cause)
 }
 
 // handleMessage 解析一条 Kafka 消息，提取 outbox 行并逐行处理。

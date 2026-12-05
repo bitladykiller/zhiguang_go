@@ -47,15 +47,7 @@ type CanalRow struct {
 	Payload       string `json:"payload,omitempty"`
 }
 
-// ExtractRows 从 Canal 包装消息中提取 outbox 行数组。
-//
-// 调用方传入的是从 Kafka 消费到的原始消息 value（CanalEnvelope 的 JSON 表示）。
-// 本函数会进行以下检查：
-//   - 表名必须是 outbox（避免处理其他表的 binlog 变更）
-//   - 变更类型必须是 INSERT 或 UPDATE（DELETE 变更不处理）
-//   - data 数组不为空
-//
-// 如果任意检查不通过，则返回空切片，调用方可以直接跳过本条消息。
+// ExtractRows 从 Canal 消息提取 outbox 的 INSERT 或 UPDATE 行，其他表和操作返回空结果。
 func ExtractRows(message []byte) ([]CanalRow, error) {
 	var envelope CanalEnvelope
 	if err := json.Unmarshal(message, &envelope); err != nil {

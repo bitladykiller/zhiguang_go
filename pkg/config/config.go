@@ -4,8 +4,7 @@
 //
 // 配置设计原则：
 //   - 所有配置字段都定义了 yaml tag，与 config.yaml / config-local.yaml 一一对应。
-//   - 可选依赖（搜索、LLM、OSS）配置不完整时不会阻止服务启动，
-//     而是由调用方自行检测并降级（返回 503）。
+//   - 可选依赖（搜索、S3）由调用方检测配置并处理降级。
 //
 // 使用方式：
 //
@@ -14,6 +13,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -28,15 +28,15 @@ type Config struct {
 	Server        ServerConfig        `yaml:"server"`
 	Database      DatabaseConfig      `yaml:"database"`
 	Redis         RedisConfig         `yaml:"redis"`
+	CounterRedis  *RedisConfig        `yaml:"counter_redis"`
 	IDGenerator   IDGeneratorConfig   `yaml:"id_generator"`
 	Kafka         KafkaConfig         `yaml:"kafka"`
 	Elasticsearch ElasticsearchConfig `yaml:"elasticsearch"`
 	Auth          AuthConfig          `yaml:"auth"`
-	OSS           OssConfig           `yaml:"oss"`
+	S3            S3Config            `yaml:"s3"`
 	Canal         CanalConfig         `yaml:"canal"`
 	Counter       CounterConfig       `yaml:"counter"`
 	Cache         CacheConfig         `yaml:"cache"`
-	LLM           LLMConfig           `yaml:"llm"`
 	Relation      RelationConfig      `yaml:"relation"`
 	Prometheus    PrometheusConfig    `yaml:"prometheus"`
 	KnowPost      KnowPostConfig      `yaml:"knowpost"`
@@ -54,9 +54,6 @@ const (
 	DefaultLikersCacheMaxSize      = 500
 	DefaultLikersCacheTTLMinutes   = 5
 	DefaultTokenBucketPExpireMs    = 60000
-	DefaultRelationL1CacheSizeMB   = 10
-	DefaultRelationL1CacheTTL      = 600
-	DefaultFillL1Limit             = 500
 	DefaultFallbackExhaustedTTLMin = 10
 	DefaultRebuildRateWindowSec    = 60
 	DefaultRebuildRatePermits      = 5
@@ -95,6 +92,7 @@ type DatabaseConfig struct {
 	DialTimeoutMs   int    `yaml:"dial_timeout_ms"`    // 连接超时（毫秒）
 	ReadTimeoutMs   int    `yaml:"read_timeout_ms"`    // 读超时（毫秒）
 	WriteTimeoutMs  int    `yaml:"write_timeout_ms"`   // 写超时（毫秒）
+	RejectReadOnly  bool   `yaml:"reject_read_only"`
 }
 
 // DSN 根据配置字段拼装 MySQL 的数据源连接串。
@@ -111,24 +109,35 @@ func (c *DatabaseConfig) DSN() string {
 	if c.WriteTimeoutMs > 0 {
 		dsn += "&writeTimeout=" + strconv.Itoa(c.WriteTimeoutMs) + "ms"
 	}
+	if c.RejectReadOnly {
+		dsn += "&rejectReadOnly=true"
+	}
 
 	return dsn
 }
 
 // RedisConfig 配置 Redis 连接参数。
 type RedisConfig struct {
-	Host            string `yaml:"host"`
-	Port            int    `yaml:"port"`
-	Password        string `yaml:"password"`
-	RequirePass     bool   `yaml:"require_pass"`
-	DB              int    `yaml:"db"`                // Redis database number (0-15)
-	PoolSize        int    `yaml:"pool_size"`         // connection pool size
-	MinIdleConns    int    `yaml:"min_idle_conns"`    // 最小空闲连接数
-	MaxRetries      int    `yaml:"max_retries"`       // 最大重试次数
-	DialTimeoutMs   int    `yaml:"dial_timeout_ms"`   // 连接超时（毫秒）
-	ReadTimeoutMs   int    `yaml:"read_timeout_ms"`   // 读超时（毫秒）
-	WriteTimeoutMs  int    `yaml:"write_timeout_ms"`  // 写超时（毫秒）
-	ConnMaxLifetime int    `yaml:"conn_max_lifetime"` // 连接最大生命周期（秒）
+	Sentinel        RedisSentinelConfig `yaml:"sentinel"`
+	Host            string              `yaml:"host"`
+	Port            int                 `yaml:"port"`
+	Password        string              `yaml:"password"`
+	RequirePass     bool                `yaml:"require_pass"`
+	DB              int                 `yaml:"db"`                // Redis database number (0-15)
+	PoolSize        int                 `yaml:"pool_size"`         // connection pool size
+	MinIdleConns    int                 `yaml:"min_idle_conns"`    // 最小空闲连接数
+	MaxRetries      int                 `yaml:"max_retries"`       // 最大重试次数
+	DialTimeoutMs   int                 `yaml:"dial_timeout_ms"`   // 连接超时（毫秒）
+	ReadTimeoutMs   int                 `yaml:"read_timeout_ms"`   // 读超时（毫秒）
+	WriteTimeoutMs  int                 `yaml:"write_timeout_ms"`  // 写超时（毫秒）
+	ConnMaxLifetime int                 `yaml:"conn_max_lifetime"` // 连接最大生命周期（秒）
+}
+
+type RedisSentinelConfig struct {
+	MasterName string   `yaml:"master_name"`
+	Addrs      []string `yaml:"addrs"`
+	Username   string   `yaml:"username"`
+	Password   string   `yaml:"password"`
 }
 
 // IDGeneratorConfig 配置本地雪花 ID 生成器。
@@ -167,10 +176,10 @@ type ElasticsearchConfig struct {
 
 // AuthConfig 聚合所有鉴权相关配置。
 type AuthConfig struct {
-	Jwt          JwtConfig          `yaml:"jwt"`
-	Verification VerificationConfig `yaml:"verification"`
-	Refresh      RefreshConfig      `yaml:"refresh"`
-	Password     PasswordConfig     `yaml:"password"`
+	Jwt JwtConfig `yaml:"jwt"`
+
+	Refresh  RefreshConfig  `yaml:"refresh"`
+	Password PasswordConfig `yaml:"password"`
 }
 
 // JwtConfig 配置 JWT 签名与过期时间。
@@ -181,33 +190,6 @@ type JwtConfig struct {
 	PublicKeyPath   string        `yaml:"public_key_path"`
 	AccessTokenTTL  time.Duration `yaml:"access_token_ttl"`
 	RefreshTokenTTL time.Duration `yaml:"refresh_token_ttl"`
-}
-
-// VerificationConfig 控制验证码相关行为。
-type VerificationConfig struct {
-	CodeLength         int            `yaml:"code_length"`
-	TTL                time.Duration  `yaml:"ttl"`
-	MaxAttempts        int            `yaml:"max_attempts"`
-	SendInterval       time.Duration  `yaml:"send_interval"`
-	DailyLimit         int            `yaml:"daily_limit"`
-	OperationTimeoutMs int            `yaml:"operation_timeout_ms"`
-	Lock               AuthLockConfig `yaml:"lock"`
-	Email              EmailConfig    `yaml:"email"`
-}
-
-// EmailConfig 配置验证码邮件的 SMTP 投递。密码只应由运行环境注入，
-// 不应写入受版本控制的 YAML 文件。
-type EmailConfig struct {
-	Enabled            bool   `yaml:"enabled"`
-	Host               string `yaml:"host"`
-	Port               int    `yaml:"port"`
-	Username           string `yaml:"username"`
-	Password           string `yaml:"password"`
-	From               string `yaml:"from"`
-	FromName           string `yaml:"from_name"`
-	TLSMode            string `yaml:"tls_mode"`
-	DialTimeoutMs      int    `yaml:"dial_timeout_ms"`
-	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
 }
 
 // PasswordConfig 约束密码强度策略。
@@ -229,20 +211,21 @@ type AuthLockConfig struct {
 	RetryIntervalMs int `yaml:"retry_interval_ms"`
 }
 
-// OssConfig 配置阿里云 OSS 对象存储。
-type OssConfig struct {
-	Enabled         *bool  `yaml:"enabled"` // 显式功能开关，nil 表示跟随配置完整性判断
-	Endpoint        string `yaml:"endpoint"`
-	AccessKeyID     string `yaml:"access_key_id"`
-	AccessKeySecret string `yaml:"access_key_secret"`
-	Bucket          string `yaml:"bucket"`
-	PublicDomain    string `yaml:"public_domain"`
-	Folder          string `yaml:"folder"`
-	PresignExpiryMs int    `yaml:"presign_expiry_ms"` // 预签名 URL 过期时间（毫秒），默认 600000 (10分钟)
+type S3Config struct {
+	InternalEndpoint string `yaml:"internal_endpoint"`
+	Enabled          *bool  `yaml:"enabled"` // 显式功能开关，nil 表示跟随配置完整性判断
+	Endpoint         string `yaml:"endpoint"`
+	AccessKeyID      string `yaml:"access_key_id"`
+	AccessKeySecret  string `yaml:"access_key_secret"`
+	Bucket           string `yaml:"bucket"`
+	Region           string `yaml:"region"`
+	PathStyle        bool   `yaml:"path_style"`
+	PresignExpiryMs  int    `yaml:"presign_expiry_ms"` // 预签名 URL 过期时间（毫秒），默认 600000 (10分钟)
 }
 
 // CanalConfig 配置阿里 Canal 的 MySQL binlog 订阅。
 type CanalConfig struct {
+	ExternalBridge  bool   `yaml:"external_bridge"`
 	Enabled         bool   `yaml:"enabled"`
 	Host            string `yaml:"host"`
 	Port            int    `yaml:"port"`
@@ -318,23 +301,9 @@ type BackoffConfig struct {
 	MaxMs  int `yaml:"max_ms"`
 }
 
-// CacheConfig 配置多级缓存系统。
+// CacheConfig 配置缓存系统。
 type CacheConfig struct {
-	L2     L2CacheConfig `yaml:"l2"`
-	HotKey HotKeyConfig  `yaml:"hotkey"`
-}
-
-// L2CacheConfig 保存不同 feed 类型对应的二级缓存配置。
-type L2CacheConfig struct {
-	PublicCfg CacheItemConfig `yaml:"public_cfg"`
-	MineCfg   CacheItemConfig `yaml:"mine_cfg"`
-}
-
-// CacheItemConfig 定义单个缓存实例的 TTL 和最大容量。
-type CacheItemConfig struct {
-	TTLSeconds         int `yaml:"ttl_seconds"`
-	MaxSize            int `yaml:"max_size"`
-	FreeCacheDefaultMB int `yaml:"free_cache_default_mb"`
+	HotKey HotKeyConfig `yaml:"hotkey"`
 }
 
 // HotKeyConfig 控制热点键识别与 TTL 延长行为。
@@ -360,43 +329,13 @@ type HotKeyConfig struct {
 	MaxLocalKeys         int `yaml:"max_local_keys"`         // 本地 map 最大键数限制，0 表示使用默认值 100000
 }
 
-// LLMConfig 配置 AI 模型连接信息。
-type LLMConfig struct {
-	Enabled       *bool          `yaml:"enabled"` // 显式功能开关，nil 表示跟随配置完整性判断
-	DeepSeek      DeepSeekConfig `yaml:"deepseek"`
-	OpenAI        OpenAIConfig   `yaml:"openai"`
-	TimeoutMs     int            `yaml:"timeout_ms"`      // HTTP 客户端超时（毫秒），默认 30000
-	MaxContentLen int            `yaml:"max_content_len"` // 内容截断长度，默认 2000
-	MaxTokens     int            `yaml:"max_tokens"`      // 生成最大 token 数，默认 100
-	SystemPrompt  string         `yaml:"system_prompt"`   // 系统提示词
-}
-
-// DeepSeekConfig 配置 DeepSeek 对话模型 API。
-type DeepSeekConfig struct {
-	APIKey      string  `yaml:"api_key"`
-	BaseURL     string  `yaml:"base_url"`
-	Model       string  `yaml:"model"`
-	APIStyle    string  `yaml:"api_style"`
-	Temperature float64 `yaml:"temperature"`
-}
-
-// OpenAIConfig 配置兼容 OpenAI 协议的 API（用于向量嵌入）。
-type OpenAIConfig struct {
-	BaseURL        string `yaml:"base_url"`
-	APIKey         string `yaml:"api_key"`
-	EmbeddingModel string `yaml:"embedding_model"`
-	Dimensions     int    `yaml:"dimensions"`
-}
-
 // RelationConfig 配置关系服务。
 type RelationConfig struct {
-	BigVThreshold  int                          `yaml:"big_v_threshold"`
 	TokenBucket    RelationTokenBucketConfig    `yaml:"token_bucket"`
 	CacheTTL       int                          `yaml:"cache_ttl"`
 	ZSetWarmLimit  int                          `yaml:"zset_warm_limit"`
 	CacheLock      RelationCacheLockConfig      `yaml:"cache_lock"`
 	InvalidateLock RelationInvalidateLockConfig `yaml:"invalidate_lock"`
-	L1Cache        RelationL1CacheConfig        `yaml:"l1_cache"`
 	Fallback       RelationFallbackConfig       `yaml:"fallback"`
 	MaxOffset      int                          `yaml:"max_offset"`
 }
@@ -421,12 +360,6 @@ type RelationInvalidateLockConfig struct {
 	WaitLimitMs int `yaml:"wait_limit_ms"`
 }
 
-// RelationL1CacheConfig 配置关系 L1 缓存参数。
-type RelationL1CacheConfig struct {
-	TTLSeconds int `yaml:"ttl_seconds"`
-	FillLimit  int `yaml:"fill_limit"`
-}
-
 // RelationFallbackConfig 配置关系降级参数。
 type RelationFallbackConfig struct {
 	ExhaustedTTLMinutes int `yaml:"exhausted_ttl_minutes"`
@@ -434,10 +367,11 @@ type RelationFallbackConfig struct {
 
 // RateLimitConfig 配置每个 IP 的滑动窗口限流参数。
 type RateLimitConfig struct {
-	Enabled       bool `yaml:"enabled"`
-	PerIP         int  `yaml:"per_ip"`          // 每个 IP 在窗口内允许的最大请求数
-	WindowMs      int  `yaml:"window_ms"`       // 滑动窗口大小（毫秒）
-	BanDurationMs int  `yaml:"ban_duration_ms"` // 超过限制后的封禁时长（毫秒）
+	FallbackPerSecond int  `yaml:"fallback_per_second"`
+	Enabled           bool `yaml:"enabled"`
+	PerIP             int  `yaml:"per_ip"`          // 每个 IP 在窗口内允许的最大请求数
+	WindowMs          int  `yaml:"window_ms"`       // 滑动窗口大小（毫秒）
+	BanDurationMs     int  `yaml:"ban_duration_ms"` // 超过限制后的封禁时长（毫秒）
 }
 
 type PrometheusConfig struct {
@@ -452,23 +386,13 @@ type KnowPostConfig struct {
 
 // KnowPostDetailCacheConfig 配置知文详情缓存。
 type KnowPostDetailCacheConfig struct {
-	L1TTLSeconds int `yaml:"l1_ttl_seconds"`
-	// VersionCacheTTLSeconds 是详情缓存版本号在进程内缓存的秒数。
-	//
-	// 版本号被编码进缓存键，因此「读 L1」必须先「知道版本号」。若每次都去 Redis 取，
-	// L1 命中也要付一次网络往返，进程内缓存就失去了意义。
-	// 用极短 TTL 缓存版本号即可让 L1 命中真正做到零 Redis IO。
-	//
-	// 取值：0 使用默认值 2 秒；负数表示关闭本缓存（每次读 Redis，保持版本号强即时）。
-	// 代价是其他实例写入后，本实例最多延迟该秒数才切到新键。
-	VersionCacheTTLSeconds int `yaml:"version_cache_ttl_seconds"`
-	NullTTLBase            int `yaml:"null_ttl_base"`
-	NullJitter             int `yaml:"null_jitter"`
-	L2TTLBase              int `yaml:"l2_ttl_base"`
-	L2Jitter               int `yaml:"l2_jitter"`
-	TTLLow                 int `yaml:"ttl_low"`
-	TTLMedium              int `yaml:"ttl_medium"`
-	TTLHigh                int `yaml:"ttl_high"`
+	NullTTLBase int `yaml:"null_ttl_base"`
+	NullJitter  int `yaml:"null_jitter"`
+	L2TTLBase   int `yaml:"l2_ttl_base"`
+	L2Jitter    int `yaml:"l2_jitter"`
+	TTLLow      int `yaml:"ttl_low"`
+	TTLMedium   int `yaml:"ttl_medium"`
+	TTLHigh     int `yaml:"ttl_high"`
 	// 存在性过滤：第三方 RedisBloom（CF.*）+ 空值缓存叠加，前置拦扫号 ID。
 	// 算法在 Redis 模块；本服务仅配置容量/键名。配置键名保留 bloom_* 兼容。
 	BloomEnabled           *bool   `yaml:"bloom_enabled"`
@@ -479,21 +403,9 @@ type KnowPostDetailCacheConfig struct {
 
 // KnowPostFeedCacheConfig 配置知文 Feed 缓存。
 type KnowPostFeedCacheConfig struct {
-	SafeSize         int `yaml:"safe_size"`
-	L1TTLSeconds     int `yaml:"l1_ttl_seconds"`
-	L2IDListTTLBase  int `yaml:"l2_id_list_ttl_base"`
-	L2IDListJitter   int `yaml:"l2_id_list_jitter"`
-	L2HasMoreTTLBase int `yaml:"l2_has_more_ttl_base"`
-	L2HasMoreJitter  int `yaml:"l2_has_more_jitter"`
-	L2ItemTTLBase    int `yaml:"l2_item_ttl_base"`
-	L2ItemJitter     int `yaml:"l2_item_jitter"`
-	L2MineTTLBase    int `yaml:"l2_mine_ttl_base"`
-	L2MineJitter     int `yaml:"l2_mine_jitter"`
-	L1MineTTLSeconds int `yaml:"l1_mine_ttl_seconds"`
-	ExtendTTLBase    int `yaml:"extend_ttl_base"`
-	TTLLow           int `yaml:"ttl_low"`
-	TTLMedium        int `yaml:"ttl_medium"`
-	TTLHigh          int `yaml:"ttl_high"`
+	SafeSize          int `yaml:"safe_size"`
+	PublicPageTTLBase int `yaml:"public_page_ttl_base"`
+	PublicPageJitter  int `yaml:"public_page_jitter"`
 }
 
 // BootstrapConfig 配置 bootstrap 模块的 runner 间隔时间。
@@ -512,15 +424,6 @@ func (c *Config) ApplyDefaults() {
 	if c.Auth.Password.MinLength <= 0 {
 		c.Auth.Password.MinLength = 8
 	}
-	if c.Auth.Verification.Email.Port <= 0 {
-		c.Auth.Verification.Email.Port = 465
-	}
-	if c.Auth.Verification.Email.TLSMode == "" {
-		c.Auth.Verification.Email.TLSMode = "implicit"
-	}
-	if c.Auth.Verification.Email.DialTimeoutMs <= 0 {
-		c.Auth.Verification.Email.DialTimeoutMs = 10000
-	}
 
 	// KnowPost defaults
 	c.KnowPost.DetailCache.ApplyDefaults()
@@ -528,9 +431,6 @@ func (c *Config) ApplyDefaults() {
 	c.KnowPost.FeedCache.ApplyDefaults()
 
 	// Relation defaults
-	if c.Relation.BigVThreshold <= 0 {
-		c.Relation.BigVThreshold = 500
-	}
 	if c.Relation.ZSetWarmLimit <= 0 {
 		c.Relation.ZSetWarmLimit = 2000
 	}
@@ -545,12 +445,6 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Relation.InvalidateLock.WaitLimitMs <= 0 {
 		c.Relation.InvalidateLock.WaitLimitMs = 2000
-	}
-	if c.Relation.L1Cache.TTLSeconds <= 0 {
-		c.Relation.L1Cache.TTLSeconds = 600
-	}
-	if c.Relation.L1Cache.FillLimit <= 0 {
-		c.Relation.L1Cache.FillLimit = 500
 	}
 	if c.Relation.Fallback.ExhaustedTTLMinutes <= 0 {
 		c.Relation.Fallback.ExhaustedTTLMinutes = 10
@@ -586,9 +480,6 @@ func (c *Config) validateCore(errs *[]string) {
 	if c.Database.DSN() == "" {
 		*errs = append(*errs, "database.dsn is required")
 	}
-	if c.Redis.Addr() == "" {
-		*errs = append(*errs, "redis.addr is required")
-	}
 	if c.Auth.Jwt.PrivateKeyPath == "" {
 		*errs = append(*errs, "auth.jwt.private_key_path is required")
 	}
@@ -611,8 +502,9 @@ func (c *Config) validateInfra(errs *[]string) {
 	if c.Database.MaxIdleConns <= 0 {
 		*errs = append(*errs, "database.max_idle_conns must be positive")
 	}
-	if c.Redis.RequirePass && c.Redis.Password == "" {
-		*errs = append(*errs, "redis: require_pass is true but password is empty")
+	c.Redis.validate("redis", errs)
+	if rc := c.CounterRedis; rc != nil {
+		rc.validate("counter_redis", errs)
 	}
 	if len(c.Kafka.Brokers) == 0 {
 		*errs = append(*errs, "kafka: at least one broker is required")
@@ -625,7 +517,33 @@ func (c *Config) validateInfra(errs *[]string) {
 	}
 }
 
-// validateOptional 校验按需启用的能力（限流 / Canal / OSS）。
+func (c RedisConfig) validate(name string, errs *[]string) {
+	if c.DB < 0 {
+		*errs = append(*errs, name+": database must be non-negative")
+	}
+	if c.RequirePass && c.Password == "" {
+		*errs = append(*errs, name+": require_pass is true but password is empty")
+	}
+	sentinel := c.Sentinel
+	if sentinel.MasterName == "" && len(sentinel.Addrs) == 0 {
+		if c.Host == "" || c.Port <= 0 || c.Port > 65535 {
+			*errs = append(*errs, name+": valid host and port required")
+		}
+		return
+	}
+	if strings.TrimSpace(sentinel.MasterName) == "" || len(sentinel.Addrs) == 0 {
+		*errs = append(*errs, name+": sentinel requires master_name and addrs")
+	}
+	for _, addr := range sentinel.Addrs {
+		host, rawPort, err := net.SplitHostPort(addr)
+		port, portErr := strconv.Atoi(rawPort)
+		if err != nil || strings.TrimSpace(host) == "" || portErr != nil || port <= 0 || port > 65535 {
+			*errs = append(*errs, name+": invalid sentinel address "+strconv.Quote(addr))
+		}
+	}
+}
+
+// validateOptional 校验按需启用的能力。
 func (c *Config) validateOptional(errs *[]string) {
 	if c.Server.RateLimit.Enabled && (c.Server.RateLimit.PerIP <= 0 || c.Server.RateLimit.WindowMs <= 0) {
 		*errs = append(*errs, "rate_limit: per_ip and window_ms must be positive when enabled")
@@ -633,31 +551,12 @@ func (c *Config) validateOptional(errs *[]string) {
 	if c.Canal.Enabled && (c.Canal.Username == "" || c.Canal.Password == "") {
 		*errs = append(*errs, "canal: username and password are required when enabled")
 	}
-	if c.Auth.Verification.Email.Enabled {
-		email := c.Auth.Verification.Email
-		if email.Host == "" || email.Username == "" || email.Password == "" || email.From == "" {
-			*errs = append(*errs, "auth.verification.email: host, username, password and from are required when enabled")
-		}
-		if email.Port <= 0 || email.Port > 65535 {
-			*errs = append(*errs, "auth.verification.email.port must be between 1 and 65535 when enabled")
-		}
-		if email.TLSMode != "implicit" && email.TLSMode != "starttls" {
-			*errs = append(*errs, "auth.verification.email.tls_mode must be implicit or starttls when enabled")
-		}
+	if c.S3.Enabled != nil && *c.S3.Enabled &&
+		(c.S3.Endpoint == "" || c.S3.Bucket == "" || c.S3.AccessKeyID == "" || c.S3.AccessKeySecret == "") {
+		*errs = append(*errs, "s3: endpoint, bucket and credentials are required when enabled")
 	}
-	if c.OSS.Endpoint != "" || c.OSS.Bucket != "" || c.OSS.AccessKeyID != "" || c.OSS.AccessKeySecret != "" {
-		if c.OSS.Endpoint == "" {
-			*errs = append(*errs, "oss: endpoint is required when oss is configured")
-		}
-		if c.OSS.Bucket == "" {
-			*errs = append(*errs, "oss: bucket is required when oss is configured")
-		}
-		if c.OSS.AccessKeyID == "" {
-			*errs = append(*errs, "oss: access_key_id is required when oss is configured")
-		}
-		if c.OSS.AccessKeySecret == "" {
-			*errs = append(*errs, "oss: access_key_secret is required when oss is configured")
-		}
+	if c.S3.PresignExpiryMs != 0 && (c.S3.PresignExpiryMs < 1000 || c.S3.PresignExpiryMs > 604800000) {
+		*errs = append(*errs, "s3: presign_expiry_ms must be between 1000 and 604800000")
 	}
 }
 
@@ -710,9 +609,6 @@ type FanoutConfig struct {
 // 这是该节默认值的**唯一出处**：全局 ApplyDefaults 与业务侧的零配置回退
 // （detailCacheConfig）都调用本方法，杜绝“两处数字靠注释保持一致”的双源漂移。
 func (c *KnowPostDetailCacheConfig) ApplyDefaults() {
-	if c.L1TTLSeconds <= 0 {
-		c.L1TTLSeconds = 60
-	}
 	if c.NullTTLBase <= 0 {
 		c.NullTTLBase = 30
 	}
@@ -758,13 +654,8 @@ func (c *KnowPostFeedCacheConfig) ApplyDefaults() {
 		p   *int
 		def int
 	}{
-		{&c.SafeSize, 50}, {&c.L1TTLSeconds, 15},
-		{&c.L2IDListTTLBase, 60}, {&c.L2IDListJitter, 31},
-		{&c.L2HasMoreTTLBase, 10}, {&c.L2HasMoreJitter, 11},
-		{&c.L2ItemTTLBase, 60}, {&c.L2ItemJitter, 31},
-		{&c.L2MineTTLBase, 30}, {&c.L2MineJitter, 21},
-		{&c.L1MineTTLSeconds, 30}, {&c.ExtendTTLBase, 60},
-		{&c.TTLLow, 30}, {&c.TTLMedium, 60}, {&c.TTLHigh, 300},
+		{&c.SafeSize, 50},
+		{&c.PublicPageTTLBase, 10}, {&c.PublicPageJitter, 11},
 	} {
 		if *d.p <= 0 {
 			*d.p = d.def

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/outbox"
 	"github.com/zhiguang/app/pkg/contextutil"
@@ -38,17 +38,6 @@ return 0
 `)
 
 // CreateDraft 创建一篇新的知文草稿，并返回其雪花算法生成的 ID。
-//
-// 幂等（X-Idempotency-Key 非空时）：
-//  1. Redis SET NX 认领 key = idem:draft:{creator}:{key}，值为 pending:{token}
-//  2. 仅认领成功者执行 InsertDraft
-//  3. 写库成功后将 key 覆盖为正式 draft id（TTL 刷新）
-//  4. 写库失败 CAS 删除本请求的 pending，允许重试
-//  5. 认领失败：若已是正式 id 则直接返回（真幂等，无 ErrConflict）；若仍是 pending 则短暂等待
-//
-// WHY 不用「先 GET 再 SET」：并发下两个请求都可能 miss 并各插一条草稿。
-// WHY 不用「先 Insert 再 SETNX」：两个请求都可能 Insert 成功，库内仍双写。
-// WHY 不返回 ErrConflict：幂等重放应返回同一 id，由 handler 正常 201/成功响应，避免前端当失败再重试。
 func (s *KnowPostService) CreateDraft(ctx context.Context, creatorID uint64, idempotencyKey string) (uint64, error) {
 	var (
 		idemKey       string
@@ -116,11 +105,6 @@ func (s *KnowPostService) CreateDraft(ctx context.Context, creatorID uint64, ide
 }
 
 // claimDraftIdempotency 尝试认领幂等键。
-//
-// 返回：
-//   - existingID, true, nil：key 已是正式 draft id，调用方应直接返回该 id
-//   - 0, false, nil：本请求 SET NX 认领成功，可继续 Insert
-//   - 0, false, err：等待超时 / Redis / context 错误
 func (s *KnowPostService) claimDraftIdempotency(ctx context.Context, idemKey, pendingMarker string) (existingID uint64, alreadyDone bool, err error) {
 	deadline := time.Now().Add(draftIdemMaxWait)
 	for {
@@ -173,38 +157,26 @@ func (s *KnowPostService) claimDraftIdempotency(ctx context.Context, idemKey, pe
 	}
 }
 
-// ConfirmContent 在用户上传内容后记录 OSS 对象元数据。
-//
-// 采用"先写 DB → 后删缓存"策略：利用 read-through 缓存加载时的 Redis
-// 分布式锁来保证并发场景下的串行化，避免"先删 → 写 DB → 再删"双删策略
-// 的中间窗口问题。
-func (s *KnowPostService) ConfirmContent(ctx context.Context, creatorID, id uint64, objectKey, etag, sha256 string, size uint64) error {
-	post := &KnowPost{
-		ID:               id,
-		CreatorID:        creatorID,
-		ContentObjectKey: &objectKey,
-		ContentEtag:      &etag,
-		ContentSize:      &size,
-		ContentSha256:    &sha256,
-		ContentURL:       jsonutil.StrPtr(s.publicURL(objectKey)),
-		UpdateTime:       time.Now(),
-	}
+const maxBodyBytes = 256 << 10
 
-	affected, err := s.repo.UpdateContent(ctx, post)
+func (s *KnowPostService) SaveContent(ctx context.Context, creatorID, id uint64, body string) error {
+	if len(body) > maxBodyBytes || strings.TrimSpace(body) == "" {
+		return errcode.ErrBadRequest.WithMsg("body must be nonempty and at most 256 KiB")
+	}
+	err := s.runKnowPostTx(ctx, id, outboxTypeKnowPostContentUpdated, func(repo Repo) error {
+		ok, err := repo.SaveContent(ctx, id, creatorID, body)
+		if err != nil {
+			return fmt.Errorf("save post body: %w", err)
+		}
+		if !ok {
+			return errcode.ErrNotFound.WithMsg("post not found or permission denied")
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("confirm content: update: %w", err)
+		return err
 	}
-	if affected == 0 {
-		return errcode.ErrNotFound.WithMsg("draft not found or permission denied")
-	}
-
 	s.invalidateCache(ctx, id)
-	s.invalidateFeedCaches(ctx, id, creatorID)
-
-	if s.auditLog != nil {
-		s.auditLog.LogAction(ctx, "delete_post", int64(creatorID), "knowpost", strconv.FormatUint(id, 10), "delete knowpost")
-	}
-
 	return nil
 }
 
@@ -244,7 +216,9 @@ func (s *KnowPostService) UpdateMetadata(ctx context.Context, creatorID, id uint
 	}
 
 	s.invalidateCache(ctx, id)
-	s.invalidateFeedCaches(ctx, id, creatorID)
+	if req.Title != nil || req.Description != nil || req.Tags != nil || req.ImgUrls != nil || req.Visible != nil {
+		s.invalidateFeedCaches(ctx, id, creatorID)
+	}
 	return nil
 }
 
@@ -293,7 +267,6 @@ func (s *KnowPostService) UpdateTop(ctx context.Context, creatorID, id uint64, i
 		return err
 	}
 	s.invalidateCache(ctx, id)
-	s.invalidateFeedCaches(ctx, id, creatorID)
 	return nil
 }
 
@@ -322,10 +295,6 @@ func (s *KnowPostService) UpdateVisibility(ctx context.Context, creatorID, id ui
 }
 
 // Delete 对知文执行软删除。
-//
-// 事务成功后：
-//  1. CF.DEL 从 RedisBloom 过滤器移除（避免软删 ID 仍被 MightContain 放行）
-//  2. 失效详情 / Feed 缓存（版本号 + NULL 仍作兜底）
 func (s *KnowPostService) Delete(ctx context.Context, creatorID, id uint64) error {
 	// 载荷带 creator_id：扩散消费者据此定位并清理作者发件箱。
 	if err := s.runKnowPostTxWithPayload(ctx, id, outboxTypeKnowPostDeleted, map[string]any{"creator_id": creatorID}, func(txRepo Repo) error {
@@ -355,14 +324,6 @@ func (s *KnowPostService) runKnowPostTx(ctx context.Context, id uint64, eventTyp
 }
 
 // runKnowPostTxWithPayload 与 runKnowPostTx 相同，但允许在 outbox 载荷中追加字段。
-//
-// WHY 需要追加字段：
-//
-//	基础载荷只有 entity/id/op/type，够搜索投影用（它会自己回查详情），
-//	但不够扩散用——扩散需要**作者 ID** 才知道该推给谁的粉丝，
-//	需要**发布时间**才能给信息流条目定序。
-//	让事件自带这些字段，消费者就不必为每条消息回查一次数据库。
-//	这也是 outbox 模式的应有之义：事件应当自描述，而不是只做一个「去查吧」的通知。
 func (s *KnowPostService) runKnowPostTxWithPayload(
 	ctx context.Context,
 	id uint64,
@@ -392,8 +353,27 @@ func (s *KnowPostService) runKnowPostTxWithPayload(
 		Payload:       json.RawMessage(payload),
 	}
 	allEvents := append([]outbox.OutboxEvent{baseEvent}, extraEvents...)
-	return outbox.RunInTx(ctx, s.db, func(tx *sqlx.Tx) error {
-		return mutate(s.repo.WithDB(tx))
+	return outbox.RunInTx(ctx, s.db, func(tx *gorm.DB) error {
+		if err := mutate(s.repo.WithDB(tx)); err != nil {
+			return err
+		}
+		if s.videosEnabled {
+			switch eventType {
+			case outboxTypeKnowPostPublished:
+				var uploading int64
+				if err := tx.Model(&videoUpload{}).Where("post_id = ? AND active_slot = 1 AND state <> 'ready' AND (state NOT IN ('uploading', 'initializing') OR expires_at > UTC_TIMESTAMP(6))", id).Count(&uploading).Error; err != nil {
+					return err
+				}
+				if uploading != 0 {
+					return errcode.ErrConflict.WithMsg("请完成或取消视频上传后再发布")
+				}
+			case outboxTypeKnowPostDeleted:
+				if err := cancelVideo(tx, id, "", true); err != nil {
+					return err
+				}
+			}
+		}
+		return outbox.EnqueueKnowPostSearch(ctx, tx, id)
 	}, allEvents)
 }
 

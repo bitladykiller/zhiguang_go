@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/outbox"
 )
@@ -41,7 +41,7 @@ func (s *RelationService) Follow(ctx context.Context, fromUserID, toUserID uint6
 	// 带新 RelationID 的 FollowCreated，消费端去重无法拦截，关注数被重复累加。
 	// 迁移判定必须在事务内完成，因此事件改为条件传入。
 	transitioned := false
-	if err := outbox.RunInTx(ctx, s.db, func(tx *sqlx.Tx) error {
+	if err := outbox.RunInTx(ctx, s.db, func(tx *gorm.DB) error {
 		txRepo := s.repo.WithDB(tx)
 		var err error
 		if transitioned, err = txRepo.UpsertFollowing(ctx, id, fromUserID, toUserID, 1); err != nil {
@@ -112,7 +112,7 @@ func (s *RelationService) Unfollow(ctx context.Context, fromUserID, toUserID uin
 		return false, fmt.Errorf("marshal unfollow event: %w", err)
 	}
 
-	txErr := outbox.RunInTx(ctx, s.db, func(tx *sqlx.Tx) error {
+	txErr := outbox.RunInTx(ctx, s.db, func(tx *gorm.DB) error {
 		txRepo := s.repo.WithDB(tx)
 		affected, err := txRepo.CancelFollowing(ctx, fromUserID, toUserID)
 		if err != nil {

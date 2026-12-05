@@ -12,20 +12,7 @@ import (
 	"github.com/zhiguang/app/internal/outbox"
 )
 
-// parseEntries 把 Canal row events 转成写入 Kafka 的 JSON 消息。
-//
-// 输入：Canal 协议中的 Entry 数组（protobuf 格式），每个 Entry 代表一条 binlog 变更。
-// 输出：JSON 序列化的 CanalEnvelope 字节数组，每条对应一个表变更事件。
-//
-// 解析流程：
-//  1. 遍历 Entry 数组，过滤出 ROWDATA 类型的条目。
-//  2. 用 protobuf 反序列化获取 RowChange 对象。
-//  3. 过滤出 INSERT 和 UPDATE 类型的变更（DELETE 不处理）。
-//  4. 遍历 RowData 的 AfterColumns，将列名映射为 CanalRow 的字段。
-//  5. 将 CanalEnvelope 序列化为 JSON。z
-//
-// WHY：需要区分事件类型是因为 outbox 消费端只关心「数据有变化」的情况，
-// 而 DELETE 的 outbox 行已经在原事务结束时被标记，不必再消费一次。
+// parseEntries 将 outbox 的行变更转成供 Kafka 投递的 Canal 消息。
 func parseEntries(entries []*pbe.Entry) ([][]byte, error) {
 	payloads := make([][]byte, 0, len(entries))
 	for _, entry := range entries {
@@ -64,28 +51,7 @@ func parseEntries(entries []*pbe.Entry) ([][]byte, error) {
 	return payloads, nil
 }
 
-// assignColumn 将 Canal 协议中的 Column 值映射到业务 CanalRow 的对应字段。
-//
-// 功能：
-//
-//	根据列名（小写比较）将 protobuf Column 对象的 Value 赋值到 CanalRow 结构体。
-//	只关注 outbox 表的必要列：id、aggregate_type、aggregate_id、type、payload。
-//	其他列会被忽略（不处理）。
-//
-// 参数：
-//   - row: 目标 CanalRow 结构体指针
-//   - col: Canal 协议中的 Column 对象，包含列名和值
-//
-// 函数调用说明：
-//   - col.GetName(): 获取 protobuf 中 Column 的 name 字段值（列名）
-//   - col.GetValue(): 获取 protobuf 中 Column 的 value 字段值（该行的列值）
-//   - strings.ToLower(name): 标准库字符串函数，将列名转为小写以不区分大小写比较
-//
-// 设计决策：
-//   - 只处理 AfterColumns（变更后的值），不处理 BeforeColumns。
-//   - 列名大小写不敏感，是因为 MySQL 的 lower_case_table_names 配置不同
-//     可能导致列名字段大小写不一致。
-//   - 未识别的列被静默忽略（不报错），因为 outbox 表可能新增非关键列。
+// assignColumn 按不区分大小写的列名填充 outbox 行，忽略未知字段。
 func assignColumn(row *outbox.CanalRow, col *pbe.Column) {
 	switch strings.ToLower(col.GetName()) {
 	case "id":

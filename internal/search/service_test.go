@@ -477,10 +477,22 @@ func TestSearch_WithTags(t *testing.T) {
 	if !strings.Contains(capturedBody, `"go"`) || !strings.Contains(capturedBody, `"redis"`) {
 		t.Errorf("tags not in filter, body = %s", capturedBody)
 	}
+	if strings.Contains(capturedBody, `"track_total_hits"`) {
+		t.Errorf("search should omit unused total hits, body = %s", capturedBody)
+	}
 }
 
 func TestSearch_WithAfter(t *testing.T) {
 	client := newMockClient(func(req *http.Request) (*http.Response, error) {
+		var body struct {
+			After json.RawMessage `json:"search_after"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if string(body.After) != `[1,0,0,0,"prevID"]` {
+			t.Errorf("unexpected search_after %s", body.After)
+		}
 		return mockESResponse(200, `{
 		  "hits": {
 		    "hits": [
@@ -848,6 +860,19 @@ func TestIndexDocument_ESError(t *testing.T) {
 	err := svc.IndexDocument(context.Background(), &SearchIndexDoc{ID: "1"})
 	if err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestIndexDocument_StaleVersion(t *testing.T) {
+	client := newMockClient(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Query().Get("version") != "1800000000000000" || req.URL.Query().Get("version_type") != "external" {
+			t.Errorf("expected external version, got %q", req.URL.RawQuery)
+		}
+		return mockESResponse(http.StatusConflict, `{"error":{"type":"version_conflict_engine_exception"}}`), nil
+	})
+	svc := &SearchService{client: client, indexName: "test-index"}
+	if err := svc.indexDocument(t.Context(), &SearchIndexDoc{ID: "1"}, 1800000000000000); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -2,6 +2,7 @@ package knowpost
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/cache"
 	"github.com/zhiguang/app/pkg/config"
@@ -39,26 +41,25 @@ type detailEngagement interface {
 //	读写路径的依赖面几乎不相交（写侧不需要 hotKey/counter，读侧不需要 db/idGen/outbox），
 //	拆开后各自 8~9 个内聚依赖，构造语义与测试边界都清晰一截。
 //
-// 缓存结构：L1(freecache) → L2(Redis, 含 "NULL" 空值哨兵) → Bloom 预判 → 锁内回源 MySQL。
-// 具体编排复用 cache.Tiered（见 internal/cache/tiered.go），本类型只提供业务件：
+// 缓存结构：Redis（含 "NULL" 空值哨兵) → Bloom 预判 → 锁内回源 MySQL。
+// 具体编排复用 cache.ReadThrough（见 internal/cache/tiered.go），本类型只提供业务件：
 // 键构造、加载器、TTL 策略、热点记录与用户态叠加。
 type KnowPostDetailService struct {
-	repo    Repo
-	redis   *redis.Client
-	l1Cache *cache.PrefixCache
-	hotKey  *cache.HotKeyDetector
+	repo   Repo
+	redis  *redis.Client
+	hotKey *cache.HotKeyDetector
 	// bloom：第三方 RedisBloom（CF.*）适配层；nil 表示关闭，fail-open。
 	bloom   *cache.RedisBloom
 	counter detailEngagement
 	logger  *zap.Logger
 	cfg     *config.KnowPostConfig
+	miss    *cache.MissPolicy
 }
 
 // NewKnowPostDetailService 创建详情读取服务。counter/hotKey/bloom 均可为 nil（对应能力降级）。
 func NewKnowPostDetailService(
 	repo Repo,
 	redisClient *redis.Client,
-	l1Cache *cache.PrefixCache,
 	hotKey *cache.HotKeyDetector,
 	bloom *cache.RedisBloom,
 	counter detailEngagement,
@@ -71,22 +72,21 @@ func NewKnowPostDetailService(
 	return &KnowPostDetailService{
 		repo:    repo,
 		redis:   redisClient,
-		l1Cache: l1Cache,
 		hotKey:  hotKey,
 		bloom:   bloom,
 		counter: counter,
 		logger:  logger,
 		cfg:     cfg,
+		miss:    cache.NewMissPolicy(16),
 	}
 }
 
 // detailCacheParams 是详情缓存的运行时参数快照（具名结构体，取值自解释）。
 type detailCacheParams struct {
-	l1TTL      int // L1（freecache）TTL，秒
 	nullBase   int // 空值哨兵 TTL 基准，秒
 	nullJitter int // 空值哨兵 TTL 抖动上限，秒
-	l2Base     int // L2（Redis）TTL 基准，秒
-	l2Jitter   int // L2（Redis）TTL 抖动上限，秒
+	l2Base     int // RedisTTL 基准，秒
+	l2Jitter   int // RedisTTL 抖动上限，秒
 	ttlMedium  int // 热点 TTL 延长的基准档
 }
 
@@ -94,7 +94,6 @@ type detailCacheParams struct {
 func (s *KnowPostDetailService) detailCacheTTLValues() detailCacheParams {
 	dc := detailCacheConfig(s.cfg)
 	return detailCacheParams{
-		l1TTL:      dc.L1TTLSeconds,
 		nullBase:   dc.NullTTLBase,
 		nullJitter: dc.NullJitter,
 		l2Base:     dc.L2TTLBase,
@@ -105,41 +104,24 @@ func (s *KnowPostDetailService) detailCacheTTLValues() detailCacheParams {
 
 // versions 返回详情版本号读取器（无状态，可按调用构造）。
 func (s *KnowPostDetailService) versions() *cache.Versions {
-	return newDetailVersions(s.redis, s.l1Cache, s.cfg)
+	return &cache.Versions{Redis: s.redis, Default: detailLayoutVer}
 }
 
 // GetDetail 返回知文详情，并补充当前用户维度的点赞/收藏状态。
-//
-// 读取顺序（由 cache.Tiered 编排）：
-//
-//	L1 → L2（"NULL" 哨兵直接 404）→ Bloom 预判（一定不存在则 404）→ 锁内 double-check → MySQL
-//
-// 顺序要点：
-//   - Bloom 放在两级缓存**之后**：缓存命中即证明存在，先问 Bloom 是白付一次往返；
-//     扫号请求必然缓存 miss，到达 Bloom 的成本与放在最前完全一样。
-//   - 用户态（liked/faved）在 Get 返回**之后**叠加——Tiered 保证缓存里只有共享视图，
-//     该字段结构上进不了缓存（历史串号事故的结构性防复发）。
-//
-// 权限：public+published 任何人可看；其余仅作者本人；已删除 404。
 func (s *KnowPostDetailService) GetDetail(ctx context.Context, id uint64, currentUserID *uint64) (*KnowPostDetailResponse, error) {
 	p := s.detailCacheTTLValues()
-	pageKey := detailPageKey(id, s.versions().Get(ctx, detailVersionKey(id)))
+	generation, versionErr := s.versions().Lookup(ctx, detailVersionKey(id))
+	pageKey := detailPageKey(id, generation)
 
-	// forbiddenErr 用于把 403 从 Loader 里带出来：
-	// 它与「不存在」不同——不写空值哨兵（内容存在，只是请求者无权看）。
-	var forbiddenErr error
-
-	tiered := &cache.Tiered[*KnowPostDetailResponse]{
-		L1:           s.l1Cache,
-		Redis:        s.redis,
-		Logger:       s.logger,
-		Encode:       func(v *KnowPostDetailResponse) ([]byte, error) { return json.Marshal(v) },
-		Decode:       parseJSON[*KnowPostDetailResponse],
-		L1TTLSeconds: p.l1TTL,
-		L2TTL: func() time.Duration {
+	cached := &cache.ReadThrough[*KnowPostDetailResponse]{
+		Redis:  s.redis,
+		Logger: s.logger,
+		Encode: func(v *KnowPostDetailResponse) ([]byte, error) { return json.Marshal(v) },
+		Decode: parseJSON[*KnowPostDetailResponse],
+		TTL: func() time.Duration {
 			base := p.l2Base + jitterN(p.l2Jitter)
 			if s.hotKey != nil {
-				// 热点内容拿更长的 L2 TTL，降低周期性回源。
+				// 热点内容拿更长的 Redis TTL，降低周期性回源。
 				base = s.hotKey.TTLForPublic(ctx, base, hotKeyID(id))
 			}
 			return time.Duration(base) * time.Second
@@ -160,62 +142,87 @@ func (s *KnowPostDetailService) GetDetail(ctx context.Context, id uint64, curren
 		LockKey:     lockKeyFor(pageKey),
 		LockOptions: knowPostLockOptions(),
 		LockRetry:   knowPostLockRetryInterval,
+		Policy:      s.miss,
+	}
+	if versionErr != nil {
+		cached.Redis = nil
+		cached.PreLoad = nil
 	}
 
-	resp, hit, err := tiered.Get(ctx, pageKey, func(ctx context.Context) (*KnowPostDetailResponse, bool, error) {
+	resp, hit, err := cached.Get(ctx, pageKey, func(ctx context.Context) (*KnowPostDetailResponse, bool, error) {
 		if s.repo == nil {
 			return nil, false, nil // 视为不存在：写哨兵，保持零依赖单测语义
 		}
-		v, loadErr := s.queryDetailFromDB(ctx, id, currentUserID)
+		v, isPublic, loadErr := s.queryDetailFromDB(ctx, id)
 		if loadErr != nil {
 			if errors.Is(loadErr, errcode.ErrNotFound) {
 				return nil, false, nil // 触发空值哨兵
 			}
-			forbiddenErr = loadErr // 403：不缓存，直接透传
 			return nil, false, loadErr
 		}
 		// 回源确认存在：渐进补齐 Bloom（无需全量预热任务）。
 		if s.bloom != nil {
 			s.bloom.AddUint64(ctx, id)
 		}
+		if !isPublic {
+			return nil, false, &privateDetail{value: v}
+		}
 		s.fillCounts(ctx, v)
 		return v, true, nil
 	})
 
+	var private *privateDetail
 	switch {
 	case errors.Is(err, cache.ErrNullCached):
 		return nil, errcode.ErrNotFound.WithMsg("content not found")
-	case forbiddenErr != nil:
-		return nil, forbiddenErr
+	case errors.As(err, &private):
+		if currentUserID == nil || strconv.FormatUint(*currentUserID, 10) != private.value.AuthorID {
+			return nil, errcode.ErrForbidden.WithMsg("no permission to view")
+		}
+		value := *private.value
+		s.fillCounts(ctx, &value)
+		return s.enrichDetail(ctx, &value, currentUserID, false), nil
 	case err != nil:
 		return nil, err
 	}
 
-	s.recordHotKeyAndExtendTTL(ctx, id, pageKey)
+	if versionErr == nil {
+		s.recordHotKeyAndExtendTTL(ctx, id, pageKey)
+	}
 
-	// L2 命中的载荷携带的是写缓存那一刻的计数，可能已过期 → 刷新；
-	// L1 命中窗口极短（秒级）、回源刚查过 → 不刷新。
-	return s.enrichDetail(ctx, resp, currentUserID, hit == cache.HitL2), nil
+	// Redis 命中的载荷携带的是写缓存那一刻的计数，可能已过期 → 刷新；
+	// 回源刚查过计数，无需刷新。
+	value := *resp
+	return s.enrichDetail(ctx, &value, currentUserID, hit == cache.HitRedis), nil
 }
 
+type privateDetail struct {
+	value *KnowPostDetailResponse
+}
+
+func (*privateDetail) Error() string { return "detail is not shared" }
+
 // queryDetailFromDB 回源查询并做状态/权限判定。
-func (s *KnowPostDetailService) queryDetailFromDB(ctx context.Context, id uint64, currentUserID *uint64) (*KnowPostDetailResponse, error) {
+func (s *KnowPostDetailService) queryDetailFromDB(ctx context.Context, id uint64) (*KnowPostDetailResponse, bool, error) {
 	row, err := s.repo.FindDetailByID(ctx, id)
-	if err != nil || row == nil || row.Status == KnowPostStatusDeleted {
-		return nil, errcode.ErrNotFound.WithMsg("content not found")
+	if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
+	}
+	if row == nil || row.Status == KnowPostStatusDeleted {
+		return nil, false, errcode.ErrNotFound.WithMsg("content not found")
 	}
 
 	isPublic := row.Status == KnowPostStatusPublished && row.Visible == KnowPostVisibilityPublic
-	isOwner := currentUserID != nil && *currentUserID == row.CreatorID
-	if !isPublic && !isOwner {
-		return nil, errcode.ErrForbidden.WithMsg("no permission to view")
+	legacyURL := row.ContentURL
+	if row.Body != nil {
+		legacyURL = nil
 	}
-
 	return &KnowPostDetailResponse{
 		ID:             strconv.FormatUint(row.ID, 10),
 		Title:          row.Title,
 		Description:    row.Description,
-		ContentURL:     row.ContentURL,
+		ContentURL:     legacyURL,
+		Body:           row.Body,
 		Images:         jsonutil.ParseStringArray(row.ImgUrls),
 		Tags:           jsonutil.ParseStringArray(row.Tags),
 		AuthorID:       strconv.FormatUint(row.CreatorID, 10),
@@ -226,7 +233,7 @@ func (s *KnowPostDetailService) queryDetailFromDB(ctx context.Context, id uint64
 		Visible:        string(row.Visible),
 		Type:           row.Type,
 		PublishTime:    row.PublishTime,
-	}, nil
+	}, isPublic, nil
 }
 
 // fillCounts 在回源结果上填充点赞/收藏计数（进入共享缓存的部分）。
@@ -246,7 +253,7 @@ func (s *KnowPostDetailService) fillCounts(ctx context.Context, resp *KnowPostDe
 // enrichDetail 在共享视图上叠加实时计数与当前用户的点赞/收藏状态。
 //
 // 这些字段不进缓存：计数会过期，用户态是请求维度的。
-// refreshCounts 仅在 L2 命中时为 true（载荷计数可能陈旧）。
+// refreshCounts 仅在 Redis 命中时为 true（载荷计数可能陈旧）。
 func (s *KnowPostDetailService) enrichDetail(ctx context.Context, base *KnowPostDetailResponse, currentUserID *uint64, refreshCounts bool) *KnowPostDetailResponse {
 	if s.counter == nil {
 		return base
@@ -275,7 +282,7 @@ func (s *KnowPostDetailService) enrichDetail(ctx context.Context, base *KnowPost
 	return base
 }
 
-// recordHotKeyAndExtendTTL 记录热点访问，并为热点内容延长详情与 Feed 碎片的 TTL。
+// recordHotKeyAndExtendTTL 记录热点访问，并为热点内容延长详情的 TTL。
 //
 // TTL 延长用 Lua 保证只增不减（多实例并发不会把 TTL 改短）；
 // 冷键直接跳过——目标 TTL 不高于基准时延长是空操作，不值得付一次往返。
@@ -291,20 +298,16 @@ func (s *KnowPostDetailService) recordHotKeyAndExtendTTL(ctx context.Context, id
 		return
 	}
 
-	if err := extendTTLDualScript.Run(ctx, s.redis, []string{pageKey, feedItemKeyU(id)}, target).Err(); err != nil {
-		s.logger.Warn("extend dual ttl failed", zap.Uint64("id", id), zap.Error(err))
+	if err := extendDetailTTLScript.Run(ctx, s.redis, []string{pageKey}, target).Err(); err != nil {
+		s.logger.Warn("extend detail ttl failed", zap.Uint64("id", id), zap.Error(err))
 	}
 }
 
-// extendTTLDualScript 原子地对两个键做「只增不减」的 TTL 延长。
-var extendTTLDualScript = redis.NewScript(`
+// extendDetailTTLScript 原子地做「只增不减」的 TTL 延长。
+var extendDetailTTLScript = redis.NewScript(`
 local current = redis.call('TTL', KEYS[1])
 if current > 0 and current < tonumber(ARGV[1]) then
     redis.call('EXPIRE', KEYS[1], ARGV[1])
-end
-current = redis.call('TTL', KEYS[2])
-if current > 0 and current < tonumber(ARGV[1]) then
-    redis.call('EXPIRE', KEYS[2], ARGV[1])
 end
 return 1
 `)

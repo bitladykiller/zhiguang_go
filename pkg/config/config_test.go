@@ -52,8 +52,8 @@ redis:
 }
 
 func TestLoadConfig_ExpandsEnvironmentVariables(t *testing.T) {
-	t.Setenv("TEST_SMTP_PASSWORD", "local-secret")
-	content := []byte("auth:\n  verification:\n    email:\n      password: $TEST_SMTP_PASSWORD\n")
+	t.Setenv("TEST_MYSQL_PASSWORD", "local-secret")
+	content := []byte("database:\n  password: $TEST_MYSQL_PASSWORD\n")
 	tmpFile, err := os.CreateTemp(t.TempDir(), "config-env-*.yaml")
 	if err != nil {
 		t.Fatalf("create temp file: %v", err)
@@ -67,8 +67,8 @@ func TestLoadConfig_ExpandsEnvironmentVariables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if cfg.Auth.Verification.Email.Password != "local-secret" {
-		t.Fatalf("password = %q, want expanded value", cfg.Auth.Verification.Email.Password)
+	if cfg.Database.Password != "local-secret" {
+		t.Fatalf("password = %q, want expanded value", cfg.Database.Password)
 	}
 }
 

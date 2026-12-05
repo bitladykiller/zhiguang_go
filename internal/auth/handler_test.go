@@ -22,18 +22,13 @@ import (
 )
 
 type mockAuthService struct {
-	sendCodeFn      func(ctx context.Context, req *SendCodeRequest) (SendCodeResponse, error)
-	registerFn      func(ctx context.Context, req *RegisterRequest, clientInfo ClientInfo) (AuthResponse, error)
-	loginFn         func(ctx context.Context, req *LoginRequest, clientInfo ClientInfo) (AuthResponse, error)
-	refreshFn       func(ctx context.Context, req *TokenRefreshRequest) (AuthResponse, error)
-	logoutFn        func(ctx context.Context, req *TokenRefreshRequest)
-	resetPasswordFn func(ctx context.Context, req *PasswordResetRequest) error
-	currentUserFn   func(ctx context.Context, userID uint64) (AuthUserResponse, error)
+	registerFn    func(ctx context.Context, req *RegisterRequest, clientInfo ClientInfo) (AuthResponse, error)
+	loginFn       func(ctx context.Context, req *LoginRequest, clientInfo ClientInfo) (AuthResponse, error)
+	refreshFn     func(ctx context.Context, req *TokenRefreshRequest) (AuthResponse, error)
+	logoutFn      func(ctx context.Context, req *TokenRefreshRequest)
+	currentUserFn func(ctx context.Context, userID uint64) (AuthUserResponse, error)
 }
 
-func (m *mockAuthService) SendCode(ctx context.Context, req *SendCodeRequest) (SendCodeResponse, error) {
-	return m.sendCodeFn(ctx, req)
-}
 func (m *mockAuthService) Register(ctx context.Context, req *RegisterRequest, clientInfo ClientInfo) (AuthResponse, error) {
 	return m.registerFn(ctx, req, clientInfo)
 }
@@ -45,9 +40,6 @@ func (m *mockAuthService) Refresh(ctx context.Context, req *TokenRefreshRequest)
 }
 func (m *mockAuthService) Logout(ctx context.Context, req *TokenRefreshRequest) {
 	m.logoutFn(ctx, req)
-}
-func (m *mockAuthService) ResetPassword(ctx context.Context, req *PasswordResetRequest) error {
-	return m.resetPasswordFn(ctx, req)
 }
 func (m *mockAuthService) CurrentUser(ctx context.Context, userID uint64) (AuthUserResponse, error) {
 	return m.currentUserFn(ctx, userID)
@@ -67,48 +59,6 @@ func setupHandlerTest(tb testing.TB) (*gin.Engine, *mockAuthService, *JwtService
 	return r, mock, jwtSvc
 }
 
-func TestHandler_SendCode(t *testing.T) {
-	r, mock, _ := setupHandlerTest(t)
-
-	t.Run("success", func(t *testing.T) {
-		mock.sendCodeFn = func(ctx context.Context, req *SendCodeRequest) (SendCodeResponse, error) {
-			return SendCodeResponse{Identifier: req.Identifier, Scene: req.Scene, ExpireSeconds: 300}, nil
-		}
-		body := `{"identifier":"13800138000","identifier_type":"PHONE","scene":"REGISTER"}`
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/api/auth/send-code", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		r.ServeHTTP(w, req)
-		if w.Code != 200 {
-			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
-		}
-		var resp struct {
-			Code int `json:"code"`
-			Data struct {
-				Identifier    string `json:"identifier"`
-				Scene         string `json:"scene"`
-				ExpireSeconds int    `json:"expire_seconds"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		if resp.Code != 0 || resp.Data.Identifier != "13800138000" {
-			t.Fatalf("unexpected response: %+v", resp)
-		}
-	})
-
-	t.Run("bind error", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/api/auth/send-code", strings.NewReader(`{invalid}`))
-		req.Header.Set("Content-Type", "application/json")
-		r.ServeHTTP(w, req)
-		if w.Code != 400 {
-			t.Fatalf("expected 400, got %d", w.Code)
-		}
-	})
-}
-
 func TestHandler_Register(t *testing.T) {
 	r, mock, _ := setupHandlerTest(t)
 
@@ -119,7 +69,7 @@ func TestHandler_Register(t *testing.T) {
 				Token: TokenResponse{AccessToken: "at", RefreshToken: "rt"},
 			}, nil
 		}
-		body := `{"identifier":"13800138000","identifier_type":"PHONE","code":"123456","agree_terms":true}`
+		body := `{"identifier":"13800138000","identifier_type":"PHONE","password":"abc123","agree_terms":true}`
 		w := httptest.NewRecorder()
 		req, _ := http.NewRequest("POST", "/api/auth/register", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -220,34 +170,6 @@ func TestHandler_Logout(t *testing.T) {
 	t.Run("bind error", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		req, _ := http.NewRequest("POST", "/api/auth/logout", strings.NewReader(`{invalid}`))
-		req.Header.Set("Content-Type", "application/json")
-		r.ServeHTTP(w, req)
-		if w.Code != 400 {
-			t.Fatalf("expected 400, got %d", w.Code)
-		}
-	})
-}
-
-func TestHandler_ResetPassword(t *testing.T) {
-	r, mock, _ := setupHandlerTest(t)
-
-	t.Run("success", func(t *testing.T) {
-		mock.resetPasswordFn = func(ctx context.Context, req *PasswordResetRequest) error {
-			return nil
-		}
-		body := `{"identifier":"13800138000","identifier_type":"PHONE","code":"123456","new_password":"abc123"}`
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/api/auth/reset-password", strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		r.ServeHTTP(w, req)
-		if w.Code != 200 {
-			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
-		}
-	})
-
-	t.Run("bind error", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("POST", "/api/auth/reset-password", strings.NewReader(`{invalid}`))
 		req.Header.Set("Content-Type", "application/json")
 		r.ServeHTTP(w, req)
 		if w.Code != 400 {
@@ -390,7 +312,7 @@ func BenchmarkRegisterHandler(b *testing.B) {
 		}, nil
 	}
 
-	body := `{"identifier":"13800138000","identifier_type":"PHONE","code":"123456","agree_terms":true}`
+	body := `{"identifier":"13800138000","identifier_type":"PHONE","password":"abc123","agree_terms":true}`
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {

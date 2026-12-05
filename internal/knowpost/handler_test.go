@@ -20,7 +20,7 @@ import (
 
 type stubWriteSvc struct {
 	createDraftFn    func(ctx context.Context, creatorID uint64, idempotencyKey string) (uint64, error)
-	confirmContentFn func(ctx context.Context, creatorID, id uint64, objectKey, etag, sha256 string, size uint64) error
+	saveContentFn    func(ctx context.Context, creatorID, id uint64, body string) error
 	updateMetadataFn func(ctx context.Context, creatorID, id uint64, req *KnowPostPatchRequest) error
 	publishFn        func(ctx context.Context, creatorID, id uint64) error
 	updateTopFn      func(ctx context.Context, creatorID, id uint64, isTop bool) error
@@ -34,11 +34,11 @@ func (s *stubWriteSvc) CreateDraft(ctx context.Context, creatorID uint64, idempo
 	}
 	return s.createDraftFn(ctx, creatorID, idempotencyKey)
 }
-func (s *stubWriteSvc) ConfirmContent(ctx context.Context, creatorID, id uint64, objectKey, etag, sha256 string, size uint64) error {
-	if s.confirmContentFn == nil {
+func (s *stubWriteSvc) SaveContent(ctx context.Context, creatorID, id uint64, body string) error {
+	if s.saveContentFn == nil {
 		return nil
 	}
-	return s.confirmContentFn(ctx, creatorID, id, objectKey, etag, sha256, size)
+	return s.saveContentFn(ctx, creatorID, id, body)
 }
 func (s *stubWriteSvc) UpdateMetadata(ctx context.Context, creatorID, id uint64, req *KnowPostPatchRequest) error {
 	if s.updateMetadataFn == nil {
@@ -88,13 +88,13 @@ type stubFeedSvc struct {
 	getHomeFeedFn   func(ctx context.Context, userID uint64, cursor string, size int) (*HomeFeedResponse, error)
 }
 
-func (s *stubFeedSvc) GetPublicFeed(ctx context.Context, page, size int, currentUserID *uint64) (*FeedPageResponse, error) {
+func (s *stubFeedSvc) GetPublicFeed(ctx context.Context, page, size int, currentUserID *uint64, cursor string) (*FeedPageResponse, error) {
 	if s.getPublicFeedFn == nil {
 		return nil, nil
 	}
 	return s.getPublicFeedFn(ctx, page, size, currentUserID)
 }
-func (s *stubFeedSvc) GetMyPublished(ctx context.Context, userID uint64, page, size int) (*FeedPageResponse, error) {
+func (s *stubFeedSvc) GetMyPublished(ctx context.Context, userID uint64, page, size int, cursor string) (*FeedPageResponse, error) {
 	if s.getMineFeedFn == nil {
 		return nil, nil
 	}
@@ -204,12 +204,12 @@ func TestCreateDraft_ServiceError(t *testing.T) {
 }
 
 // ============================================================================
-// ConfirmContent tests
+// SaveContent tests
 // ============================================================================
 
-func TestConfirmContent_Success(t *testing.T) {
+func TestSaveContent_Success(t *testing.T) {
 	writeSvc := &stubWriteSvc{
-		confirmContentFn: func(_ context.Context, creatorID, id uint64, objectKey, etag, sha256 string, size uint64) error {
+		saveContentFn: func(_ context.Context, creatorID, id uint64, body string) error {
 			if creatorID != 42 || id != 123 {
 				t.Errorf("unexpected args: creatorID=%d id=%d", creatorID, id)
 			}
@@ -219,10 +219,7 @@ func TestConfirmContent_Success(t *testing.T) {
 	h := newKnowPostHandler(writeSvc, &stubReadSvc{}, &stubFeedSvc{})
 	r := setupKnowPostRouter(h, true)
 	body := map[string]any{
-		"object_key": "posts/abc",
-		"etag":       "etag123",
-		"sha256":     "sha256val",
-		"size":       1024,
+		"body": "new post body",
 	}
 	w := performJSON(r, "PUT", "/api/v1/knowposts/123/content", body)
 
@@ -231,7 +228,7 @@ func TestConfirmContent_Success(t *testing.T) {
 	}
 }
 
-func TestConfirmContent_Unauthorized(t *testing.T) {
+func TestSaveContent_Unauthorized(t *testing.T) {
 	h := newKnowPostHandler(&stubWriteSvc{}, &stubReadSvc{}, &stubFeedSvc{})
 	r := setupKnowPostRouter(h, false)
 	w := performJSON(r, "PUT", "/api/v1/knowposts/123/content", map[string]string{"object_key": "x"})
@@ -241,7 +238,7 @@ func TestConfirmContent_Unauthorized(t *testing.T) {
 	}
 }
 
-func TestConfirmContent_InvalidID(t *testing.T) {
+func TestSaveContent_InvalidID(t *testing.T) {
 	h := newKnowPostHandler(&stubWriteSvc{}, &stubReadSvc{}, &stubFeedSvc{})
 	r := setupKnowPostRouter(h, true)
 	w := performJSON(r, "PUT", "/api/v1/knowposts/abc/content", map[string]string{"object_key": "x"})
@@ -251,7 +248,7 @@ func TestConfirmContent_InvalidID(t *testing.T) {
 	}
 }
 
-func TestConfirmContent_InvalidBody(t *testing.T) {
+func TestSaveContent_InvalidBody(t *testing.T) {
 	h := newKnowPostHandler(&stubWriteSvc{}, &stubReadSvc{}, &stubFeedSvc{})
 	r := setupKnowPostRouter(h, true)
 	w := performJSON(r, "PUT", "/api/v1/knowposts/123/content", map[string]string{"wrong": "field"})
@@ -261,19 +258,16 @@ func TestConfirmContent_InvalidBody(t *testing.T) {
 	}
 }
 
-func TestConfirmContent_ServiceError(t *testing.T) {
+func TestSaveContent_ServiceError(t *testing.T) {
 	writeSvc := &stubWriteSvc{
-		confirmContentFn: func(_ context.Context, _, _ uint64, _, _, _ string, _ uint64) error {
+		saveContentFn: func(_ context.Context, _, _ uint64, _ string) error {
 			return errors.New("storage error")
 		},
 	}
 	h := newKnowPostHandler(writeSvc, &stubReadSvc{}, &stubFeedSvc{})
 	r := setupKnowPostRouter(h, true)
 	body := map[string]any{
-		"object_key": "posts/abc",
-		"etag":       "e",
-		"sha256":     "s",
-		"size":       10,
+		"body": "new post body",
 	}
 	w := performJSON(r, "PUT", "/api/v1/knowposts/123/content", body)
 

@@ -17,14 +17,25 @@ import (
 	"flag"
 	"log"
 
+	"go.uber.org/zap"
+
 	"github.com/zhiguang/app/internal/bootstrap"
+	"github.com/zhiguang/app/internal/database"
 	"github.com/zhiguang/app/internal/server"
+	"github.com/zhiguang/app/pkg/config"
 )
 
 func main() {
 	// 解析命令行参数：--config 指定配置文件路径，默认指向 config/config.yaml
 	configPath := flag.String("config", "config/config.yaml", "path to configuration file")
+	migrateOnly := flag.Bool("migrate-only", false, "apply MySQL migrations and exit")
 	flag.Parse()
+	if *migrateOnly {
+		if err := migrate(*configPath); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	// 初始化应用：该调用会完成所有数据库/缓存/消息队列连接的建立，
 	// 以及所有业务服务的装配和路由注册。
@@ -37,6 +48,21 @@ func main() {
 	if err := app.Run(); err != nil {
 		log.Fatalf("Application error: %v", err)
 	}
+}
+
+func migrate(path string) error {
+	cfg, err := config.LoadConfig(path)
+	if err != nil {
+		return err
+	}
+	cfg.ApplyDefaults()
+	logger := zap.NewExample()
+	_, pool, err := database.NewDB(&cfg.Database, logger)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	return database.RunMigrations(pool, logger)
 }
 
 // initializeApp 通过手动装配的方式完成全部依赖注入，不依赖代码生成。

@@ -10,7 +10,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 
-	"github.com/zhiguang/app/internal/model"
 	"github.com/zhiguang/app/internal/outbox"
 )
 
@@ -109,7 +108,7 @@ func TestFanoutPost_NormalAuthorPushesToFollowers(t *testing.T) {
 	svc := NewService(rdb, &stubFollowers{fans: fans},
 		&stubFollowerCount{counts: map[uint64]int64{7: 2}, known: true}, zap.NewNop(), testConfig())
 
-	event := &model.FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
+	event := &FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
 	if err := svc.FanoutPost(context.Background(), event); err != nil {
 		t.Fatalf("FanoutPost: %v", err)
 	}
@@ -152,7 +151,7 @@ func TestFanoutPost_CelebritySkipsPush(t *testing.T) {
 	svc := NewService(rdb, &stubFollowers{fans: fans},
 		&stubFollowerCount{counts: map[uint64]int64{7: 9999}, known: true}, zap.NewNop(), testConfig())
 
-	event := &model.FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
+	event := &FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
 	if err := svc.FanoutPost(context.Background(), event); err != nil {
 		t.Fatalf("FanoutPost: %v", err)
 	}
@@ -177,7 +176,7 @@ func TestFanoutPost_CrossesThresholdDuringPush(t *testing.T) {
 	svc := NewService(rdb, &stubFollowers{fans: fans},
 		&stubFollowerCount{known: false}, zap.NewNop(), testConfig())
 
-	event := &model.FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
+	event := &FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
 	if err := svc.FanoutPost(context.Background(), event); err != nil {
 		t.Fatalf("FanoutPost: %v", err)
 	}
@@ -194,7 +193,7 @@ func TestFanoutPost_CrossesThresholdDuringPush(t *testing.T) {
 	}
 
 	// 后续帖子直接走拉路
-	if err := svc.FanoutPost(context.Background(), &model.FanoutEvent{PostID: 43, CreatorID: 7, CreatedAt: 1700000100}); err != nil {
+	if err := svc.FanoutPost(context.Background(), &FanoutEvent{PostID: 43, CreatorID: 7, CreatedAt: 1700000100}); err != nil {
 		t.Fatalf("second FanoutPost: %v", err)
 	}
 	members, _ := srv.ZMembers(timelineKey(1))
@@ -214,7 +213,7 @@ func TestFanoutPost_TrimsTimeline(t *testing.T) {
 		&stubFollowerCount{counts: map[uint64]int64{7: 1}, known: true}, zap.NewNop(), cfg)
 
 	for i := 1; i <= 5; i++ {
-		event := &model.FanoutEvent{PostID: uint64(i), CreatorID: 7, CreatedAt: int64(1700000000 + i)}
+		event := &FanoutEvent{PostID: uint64(i), CreatorID: 7, CreatedAt: int64(1700000000 + i)}
 		if err := svc.FanoutPost(context.Background(), event); err != nil {
 			t.Fatalf("FanoutPost %d: %v", i, err)
 		}
@@ -240,7 +239,7 @@ func TestFanoutPost_Idempotent(t *testing.T) {
 	svc := NewService(rdb, &stubFollowers{fans: []uint64{1001}},
 		&stubFollowerCount{counts: map[uint64]int64{7: 1}, known: true}, zap.NewNop(), testConfig())
 
-	event := &model.FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
+	event := &FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
 	for i := 0; i < 3; i++ {
 		if err := svc.FanoutPost(context.Background(), event); err != nil {
 			t.Fatalf("FanoutPost #%d: %v", i, err)
@@ -257,7 +256,7 @@ func TestFanoutPost_FollowerListErrorPropagates(t *testing.T) {
 	svc := NewService(rdb, &stubFollowers{err: errors.New("db down")},
 		&stubFollowerCount{counts: map[uint64]int64{7: 1}, known: true}, zap.NewNop(), testConfig())
 
-	err := svc.FanoutPost(context.Background(), &model.FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1})
+	err := svc.FanoutPost(context.Background(), &FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1})
 	if err == nil {
 		t.Fatal("expected an error so the message gets redelivered")
 	}
@@ -772,7 +771,7 @@ func TestFanoutThenRemovePost_EndToEnd(t *testing.T) {
 	svc := NewService(rdb, &stubFollowers{fans: fans},
 		&stubFollowerCount{counts: map[uint64]int64{7: 2}, known: true}, zap.NewNop(), testConfig())
 
-	event := &model.FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
+	event := &FanoutEvent{PostID: 42, CreatorID: 7, CreatedAt: 1700000000}
 	if err := svc.FanoutPost(context.Background(), event); err != nil {
 		t.Fatalf("FanoutPost: %v", err)
 	}

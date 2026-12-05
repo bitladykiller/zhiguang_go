@@ -31,6 +31,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 
 	"github.com/zhiguang/app/pkg/config"
 )
@@ -42,8 +43,7 @@ import (
 //	ARGV[2] = 窗口内允许的最大请求数
 //	ARGV[3] = 本次请求的唯一成员标识
 //
-// 返回 {allowed, remaining}：allowed 为 1 表示放行，remaining 是放行后窗口内的剩余配额。
-// 拒绝时 remaining 恒为 0。
+// 放行时返回 {1, 剩余配额}，拒绝时返回 {0, 窗口释放配额前的毫秒数}。
 var rateLimitScript = redis.NewScript(`
 local key = KEYS[1]
 local windowMs = tonumber(ARGV[1])
@@ -60,7 +60,8 @@ local count = redis.call('ZCARD', key)
 if count >= maxRequests then
   -- 仍然续期，避免持续打满的 key 因过期而重置窗口
   redis.call('PEXPIRE', key, windowMs)
-  return {0, 0}
+  local boundary = redis.call('ZRANGE', key, count - maxRequests, count - maxRequests, 'WITHSCORES')
+  return {0, tonumber(boundary[2]) + windowMs - currentMs}
 end
 
 redis.call('ZADD', key, currentMs, member)
@@ -96,6 +97,7 @@ type RateLimiter struct {
 	redisClient *redis.Client
 	cfg         config.RateLimitConfig
 	logger      *zap.Logger
+	fallback    *rate.Limiter
 }
 
 // NewRateLimiter 创建限流器。redisClient 为 nil 或配置未启用时，中间件退化为直接放行。
@@ -103,17 +105,19 @@ func NewRateLimiter(redisClient *redis.Client, cfg config.RateLimitConfig, logge
 	if logger == nil {
 		logger = zap.NewNop()
 	}
+	fallbackRate := cfg.FallbackPerSecond
+	if fallbackRate <= 0 {
+		fallbackRate = 100
+	}
 	return &RateLimiter{
 		redisClient: redisClient,
 		cfg:         cfg,
 		logger:      logger,
+		fallback:    rate.NewLimiter(rate.Limit(fallbackRate), fallbackRate),
 	}
 }
 
-// Middleware 返回限流中间件。
-//
-// 判定顺序：封禁名单 → 滑动窗口。Redis 故障时 fail-open（放行并告警），
-// 避免限流组件自身的可用性问题演变成整站不可用。
+// Middleware 检查封禁和滑动窗口，Redis 不可用时使用进程级令牌桶。
 func (rl *RateLimiter) Middleware() gin.HandlerFunc {
 	if !rl.cfg.Enabled || rl.redisClient == nil {
 		return func(c *gin.Context) {
@@ -122,13 +126,19 @@ func (rl *RateLimiter) Middleware() gin.HandlerFunc {
 	}
 
 	return func(c *gin.Context) {
+		switch c.FullPath() {
+		case "/health", "/health/ready", "/health/runners":
+			c.Next()
+			return
+		}
 		ip := rl.clientIP(c)
-		ctx := c.Request.Context()
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 100*time.Millisecond)
+		defer cancel()
 
 		banKey := "ratelimit:ban:" + ip
-		banned, err := rl.redisClient.Exists(ctx, banKey).Result()
-		if err == nil && banned > 0 {
-			rl.reject(c)
+		banTTL, err := rl.redisClient.PTTL(ctx, banKey).Result()
+		if err == nil && banTTL >= -1 {
+			rl.reject(c, banTTL)
 			return
 		}
 
@@ -138,14 +148,17 @@ func (rl *RateLimiter) Middleware() gin.HandlerFunc {
 			rl.cfg.WindowMs, rl.cfg.PerIP, nextRateLimitMember(),
 		).Int64Slice()
 		if err != nil || len(res) != 2 {
-			rl.logger.Warn("rate limit script failed", zap.String("ip", ip), zap.Error(err))
+			if !rl.fallback.Allow() {
+				rl.reject(c, time.Second)
+				return
+			}
 			c.Next()
 			return
 		}
 
 		if res[0] == 0 {
-			rl.ban(ctx, banKey, ip)
-			rl.reject(c)
+			windowWait := time.Duration(res[1]) * time.Millisecond
+			rl.reject(c, max(windowWait, rl.ban(ctx, banKey, ip)))
 			return
 		}
 
@@ -170,23 +183,36 @@ func (rl *RateLimiter) clientIP(c *gin.Context) string {
 }
 
 // ban 在配置了封禁时长时把该 IP 加入封禁名单。
-func (rl *RateLimiter) ban(ctx context.Context, banKey, ip string) {
+func (rl *RateLimiter) ban(ctx context.Context, banKey, ip string) time.Duration {
 	if rl.cfg.BanDurationMs <= 0 {
-		return
+		return 0
 	}
 	banDuration := time.Duration(rl.cfg.BanDurationMs) * time.Millisecond
-	if err := rl.redisClient.Set(ctx, banKey, "1", banDuration).Err(); err != nil {
+	created, err := rl.redisClient.SetNX(ctx, banKey, "1", banDuration).Result()
+	if err != nil {
 		rl.logger.Warn("failed to set ban key", zap.String("ip", ip), zap.Error(err))
+		return 0
 	}
+	if created {
+		return banDuration
+	}
+	ttl, err := rl.redisClient.PTTL(ctx, banKey).Result()
+	if err != nil {
+		return 0
+	}
+	return ttl
 }
 
 // reject 统一输出 429 响应。
-func (rl *RateLimiter) reject(c *gin.Context) {
+func (rl *RateLimiter) reject(c *gin.Context, wait time.Duration) {
 	c.Header("X-RateLimit-Limit", strconv.Itoa(rl.cfg.PerIP))
 	c.Header("X-RateLimit-Remaining", "0")
-	if rl.cfg.WindowMs > 0 {
-		retryAfter := (rl.cfg.WindowMs + 999) / 1000
-		c.Header("Retry-After", strconv.Itoa(retryAfter))
+	if wait >= 0 {
+		seconds := wait / time.Second
+		if wait%time.Second != 0 {
+			seconds++
+		}
+		c.Header("Retry-After", strconv.FormatInt(int64(seconds), 10))
 	}
 	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 		"code":    429,

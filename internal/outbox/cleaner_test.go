@@ -6,19 +6,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhiguang/app/pkg/testutil"
+
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
-func newMockDB(t *testing.T) (*sqlx.DB, sqlmock.Sqlmock) {
+func newMockDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock) {
 	t.Helper()
 	raw, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatalf("sqlmock: %v", err)
 	}
 	t.Cleanup(func() { _ = raw.Close() })
-	return sqlx.NewDb(raw, "mysql"), mock
+	return testutil.GormDB(t, raw), mock
 }
 
 // TestCleaner_BatchesUntilDrained 验证分批删除直到不足一批为止。
@@ -83,33 +85,5 @@ func TestCleaner_StartHonorsContext(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Start did not return after context cancellation")
-	}
-}
-
-// TestDeadLetterRepository_Create 验证死信落库的字段与语义。
-func TestDeadLetterRepository_Create(t *testing.T) {
-	db, mock := newMockDB(t)
-	r := NewDeadLetterRepository(db)
-	raw := []byte(`{"id":42}`)
-	stored := deadLetterPayload(raw)
-
-	mock.ExpectExec(`INSERT INTO counter_failed_messages`).
-		WithArgs("canal-outbox", "key-1", stored, "boom").
-		WillReturnResult(sqlmock.NewResult(1, 1))
-
-	if err := r.Create(context.Background(), "canal-outbox", "key-1", raw, errors.New("boom")); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("expectations: %v", err)
-	}
-
-	// nil 仓储 / nil db 安全
-	var nilRepo *DeadLetterRepository
-	if err := nilRepo.Create(context.Background(), "t", "k", nil, nil); err != nil {
-		t.Fatalf("nil repo: %v", err)
-	}
-	if NewDeadLetterRepository(nil) != nil {
-		t.Fatal("nil db should yield nil repository")
 	}
 }

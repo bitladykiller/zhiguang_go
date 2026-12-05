@@ -56,16 +56,6 @@ auth:
     public_key_path: config/keys/public.pem
     access_token_ttl: 15m
     refresh_token_ttl: 168h
-  verification:
-    code_length: 6
-    ttl: 5m
-    max_attempts: 5
-    send_interval: 60s
-    daily_limit: 10
-    lock:
-      ttl_ms: 5000
-      watchdog_ms: 15000
-      retry_interval_ms: 100
   refresh:
     lock:
       ttl_ms: 5000
@@ -75,13 +65,13 @@ auth:
     bcrypt_cost: 12
     min_length: 8
 
-oss:
-  endpoint: oss-cn-beijing.aliyuncs.com
-  access_key_id: "your_access_key"
-  access_key_secret: "your_secret"
-  bucket: "your_bucket"
-  public_domain: ""
-  folder: avatars
+s3:
+  endpoint: "$S3_ENDPOINT"
+  access_key_id: "$S3_ACCESS_KEY_ID"
+  access_key_secret: "$S3_ACCESS_KEY_SECRET"
+  bucket: "$S3_BUCKET"
+  region: us-east-1
+  path_style: true
 
 canal:
   enabled: true
@@ -115,13 +105,6 @@ counter:
       max_ms: 30000
 
 cache:
-  l2:
-    public_cfg:
-      ttl_seconds: 15
-      max_size: 1000
-    mine_cfg:
-      ttl_seconds: 10
-      max_size: 1000
   hotkey:
     bucket_size_seconds: 6
     bucket_count: 10
@@ -135,20 +118,7 @@ cache:
     extend_high_seconds: 120
     hot_mark_ttl_seconds: 60
 
-llm:
-  deepseek:
-    api_key: "your_api_key"
-    base_url: https://api.deepseek.com
-    model: deepseek-chat
-    temperature: 0.8
-  openai:
-    base_url: https://dashscope.aliyuncs.com/compatible-mode
-    api_key: "your_api_key"
-    embedding_model: text-embedding-v4
-    dimensions: 1536
-
 relation:
-  big_v_threshold: 500
   cache_ttl: 7200
   zset_warm_limit: 2000
   token_bucket:
@@ -162,18 +132,11 @@ relation:
     retry_interval_ms: 50
   invalidate_lock:
     wait_limit_ms: 2000
-  l1_cache:
-    ttl_seconds: 600
-    fill_limit: 500
   fallback:
     exhausted_ttl_minutes: 10
 
 knowpost:
   detail_cache:
-    # 版本号进程内短缓存秒数：0=默认 2 秒；负数=关闭（每次读 Redis）。
-    # 让 L1 命中真正零 Redis 往返；代价是跨实例写入最多延迟该秒数才切新键。
-    version_cache_ttl_seconds: 0
-    l1_ttl_seconds: 60
     null_ttl_base: 30
     null_jitter: 31
     l2_ttl_base: 60
@@ -188,20 +151,8 @@ knowpost:
     bloom_key: "cf:knowpost:ids"
   feed_cache:
     safe_size: 50
-    l1_ttl_seconds: 15
-    l2_id_list_ttl_base: 60
-    l2_id_list_jitter: 31
-    l2_has_more_ttl_base: 10
-    l2_has_more_jitter: 11
-    l2_item_ttl_base: 60
-    l2_item_jitter: 31
-    l2_mine_ttl_base: 30
-    l2_mine_jitter: 21
-    l1_mine_ttl_seconds: 30
-    extend_ttl_base: 60
-    ttl_low: 30
-    ttl_medium: 60
-    ttl_high: 300
+    public_page_ttl_base: 10
+    public_page_jitter: 11
 
 bootstrap:
   relation_outbox_interval_ms: 1000

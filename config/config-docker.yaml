@@ -11,39 +11,47 @@ server:
     - "http://localhost:5173"
 
 database:
-  host: mysql
-  port: 3306
-  user: root
-  password: "$MYSQL_ROOT_PASSWORD"
+  host: "$ZG_MYSQL_HOST"
+  port: ${ZG_MYSQL_PORT}
+  user: "$ZG_MYSQL_USER"
+  password: "$ZG_MYSQL_PASSWORD"
   name: zhiguang
   charset: utf8mb4
-  max_open_conns: 50
-  max_idle_conns: 10
+  max_open_conns: ${ZG_MYSQL_MAX_OPEN_CONNS}
+  max_idle_conns: ${ZG_MYSQL_MAX_IDLE_CONNS}
   conn_max_lifetime: 3600
+  reject_read_only: true
 
 redis:
-  host: redis
-  port: 6379
-  password: ""
+  host: "$ZG_REDIS_HOST"
+  port: ${ZG_REDIS_PORT}
+  password: "$ZG_REDIS_PASSWORD"
   db: 0
   pool_size: 20
+  sentinel:
+    master_name: "$ZG_REDIS_SENTINEL_MASTER"
+    addrs: ${ZG_REDIS_SENTINEL_ADDRS}
+    username: "$ZG_REDIS_SENTINEL_USERNAME"
+    password: "$ZG_REDIS_SENTINEL_PASSWORD"
+
+# Start the counter-storage profile and migrate existing counter data before enabling.
+# counter_redis:
+#   host: counter-redis
+#   port: 6379
+#   db: 0
 
 id_generator:
   machine_id: 0
-  worker_id: 1
+  worker_id: ${ZG_SNOWFLAKE_WORKER_ID}
 
 kafka:
-  brokers:
-    - kafka:9092
-    - kafka2:9092
-    - kafka3:9092
+  brokers: ${ZG_KAFKA_BROKERS}
   consumer_group: counter-agg
   topics:
     counter_events: counter-events
 
 elasticsearch:
-  uris:
-    - http://elasticsearch:9200
+  uris: ${ZG_ES_URIS}
   index_name: zhiguang-ai-index
   max_retries: 3
 
@@ -55,26 +63,6 @@ auth:
     public_key_path: /run/secrets/jwt_public_key
     access_token_ttl: 15m
     refresh_token_ttl: 168h
-  verification:
-    code_length: 6
-    ttl: 5m
-    max_attempts: 5
-    send_interval: 60s
-    daily_limit: 10
-    lock:
-      ttl_ms: 5000
-      watchdog_ms: 15000
-      retry_interval_ms: 100
-    email:
-      enabled: true
-      host: "$SMTP_HOST"
-      port: $SMTP_PORT
-      username: "$SMTP_USERNAME"
-      password: "$SMTP_PASSWORD"
-      from: "$SMTP_FROM"
-      from_name: "$SMTP_FROM_NAME"
-      tls_mode: "$SMTP_TLS_MODE"
-      dial_timeout_ms: 10000
   refresh:
     lock:
       ttl_ms: 5000
@@ -84,18 +72,20 @@ auth:
     bcrypt_cost: 12
     min_length: 8
 
-oss:
-  endpoint: ""
-  access_key_id: ""
-  access_key_secret: ""
-  bucket: ""
-  public_domain: ""
-  folder: avatars
+s3:
+  endpoint: "$S3_ENDPOINT"
+  internal_endpoint: "$S3_INTERNAL_ENDPOINT"
+  access_key_id: "$S3_ACCESS_KEY_ID"
+  access_key_secret: "$S3_ACCESS_KEY_SECRET"
+  bucket: "$S3_BUCKET"
+  region: us-east-1
+  path_style: true
 
 canal:
+  external_bridge: true
   enabled: true
-  host: canal
-  port: 11111
+  host: "$ZG_CANAL_HOST"
+  port: ${ZG_CANAL_PORT}
   destination: example
   username: canal
   password: canal
@@ -125,13 +115,6 @@ counter:
       max_ms: 30000
 
 cache:
-  l2:
-    public_cfg:
-      ttl_seconds: 15
-      max_size: 1000
-    mine_cfg:
-      ttl_seconds: 10
-      max_size: 1000
   hotkey:
     bucket_size_seconds: 6
     bucket_count: 10
@@ -144,19 +127,6 @@ cache:
     extend_medium_seconds: 60
     extend_high_seconds: 120
     hot_mark_ttl_seconds: 60
-
-llm:
-  deepseek:
-    api_key: "$LLM_API_KEY"
-    base_url: "$LLM_BASE_URL"
-    model: "$LLM_MODEL"
-    api_style: responses
-    temperature: 0.8
-  openai:
-    base_url: ""
-    api_key: ""
-    embedding_model: ""
-    dimensions: 1536
 
 # 信息流扩散（推拉结合）：普通作者走写扩散，大 V 走读扩散
 # 详见 docs/modules/14-信息流扩散：读扩散写扩散与推拉结合.md

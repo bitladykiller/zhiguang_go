@@ -48,7 +48,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 
-	"github.com/zhiguang/app/internal/model"
 	"github.com/zhiguang/app/pkg/metrics"
 )
 
@@ -107,20 +106,8 @@ func (s *Service) Celebrities() *CelebrityRegistry {
 	return s.celebrities
 }
 
-// FanoutPost 处理一条新发布的知文。
-//
-// 执行顺序（顺序本身很重要）：
-//
-//  1. **先写发件箱**。这一步无条件执行且是 O(1)。
-//     即使随后的推送失败或作者是大 V，读者仍能通过拉路看到这条帖子——
-//     发件箱是内容可达性的兜底。
-//  2. 判定作者是否大 V；是则直接结束（读者会拉）。
-//  3. 否则游标遍历粉丝并分批推送，**边推边数**：
-//     累计触达超过阈值即中止推送、把作者补记为大 V，后续帖子自动走拉路。
-//
-// 幂等性：ZADD 对同一 member 是覆盖语义，重复消费同一条消息不会产生重复条目，
-// 因此本方法可以安全地被 Kafka 重投。
-func (s *Service) FanoutPost(ctx context.Context, event *model.FanoutEvent) error {
+// FanoutPost 写入作者发件箱。普通作者的知文同时推送给粉丝，大 V 走读扩散。
+func (s *Service) FanoutPost(ctx context.Context, event *FanoutEvent) error {
 	if s == nil || s.redisClient == nil || event == nil {
 		return nil
 	}
@@ -144,7 +131,7 @@ func (s *Service) FanoutPost(ctx context.Context, event *model.FanoutEvent) erro
 }
 
 // writeAuthorBox 把帖子写入作者发件箱，并裁剪到配置的长度上限。
-func (s *Service) writeAuthorBox(ctx context.Context, event *model.FanoutEvent) error {
+func (s *Service) writeAuthorBox(ctx context.Context, event *FanoutEvent) error {
 	key := authorBoxKey(event.CreatorID)
 	member := strconv.FormatUint(event.PostID, 10)
 
@@ -159,7 +146,7 @@ func (s *Service) writeAuthorBox(ctx context.Context, event *model.FanoutEvent) 
 }
 
 // pushToFollowers 把帖子推送到全部粉丝的收件箱，并在触达量超阈值时转为拉模式。
-func (s *Service) pushToFollowers(ctx context.Context, event *model.FanoutEvent) error {
+func (s *Service) pushToFollowers(ctx context.Context, event *FanoutEvent) error {
 	member := strconv.FormatUint(event.PostID, 10)
 	score := float64(event.CreatedAt)
 
@@ -221,15 +208,7 @@ func (s *Service) pushToFollowers(ctx context.Context, event *model.FanoutEvent)
 	return nil
 }
 
-// pushBatch 用一次 pipeline 把帖子写入一批粉丝的收件箱，并维护删帖用的反向索引。
-//
-// 对每个粉丝 Fi：
-//
-//	ZADD timeline:{Fi} score postID
-//	SADD inbox_ref:{postID} Fi
-//
-// inbox_ref 与 timeline 同 TTL：收件箱过期后索引无意义，应对齐回收。
-// ZADD/SADD 均幂等，Kafka 重投不会产生重复成员。
+// pushBatch 批量写入收件箱及删除知文时使用的反向索引。
 func (s *Service) pushBatch(ctx context.Context, fans []uint64, member string, score float64) error {
 	refKey := inboxRefKeyFromMember(member)
 	pipe := s.redisClient.Pipeline()
@@ -248,15 +227,7 @@ func (s *Service) pushBatch(ctx context.Context, fans []uint64, member string, s
 	return nil
 }
 
-// RemovePost 从发件箱与各粉丝收件箱中移除一条帖子。
-//
-// 用于知文被删除或转为不可见时清理扩散痕迹。
-//
-//  1. 必清 authorbox——拉路与关注回填的数据源，死 ID 会占槽并被回填复制。
-//  2. 按 inbox_ref:{postID} 分批 ZREM 各粉丝 timeline——写扩散时维护的「推给过谁」。
-//  3. 读路径 FindByIDs 仍过滤已删帖，作为索引缺失/异步窗口的兜底。
-//
-// 大 V 未走推时 inbox_ref 为空，第 2 步 no-op，行为与「只清发件箱」一致。
+// RemovePost 从作者发件箱移除知文，并按反向索引清理已推送的收件箱。
 func (s *Service) RemovePost(ctx context.Context, authorID, postID uint64) error {
 	if s == nil || s.redisClient == nil {
 		return nil

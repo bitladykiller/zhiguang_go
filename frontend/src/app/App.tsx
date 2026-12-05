@@ -3,6 +3,7 @@ import CreatePage from "@/pages/CreatePage";
 import HomePage from "@/pages/HomePage";
 import LearningPage from "@/pages/LearningPage";
 import LoginPage from "@/pages/LoginPage";
+import NotificationsPage from "@/pages/NotificationsPage";
 import PostDetailPage from "@/pages/PostDetailPage";
 import ProfilePage from "@/pages/ProfilePage";
 import RegisterPage from "@/pages/RegisterPage";
@@ -16,6 +17,7 @@ const App = () => {
       <Route path="/create" element={<CreatePage />} />
       <Route path="/learn" element={<LearningPage />} />
       <Route path="/profile" element={<ProfilePage />} />
+      <Route path="/notifications" element={<NotificationsPage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route path="/post/:id" element={<PostDetailPage />} />

@@ -1,0 +1,88 @@
+.discussion {
+  margin-top: 2rem;
+  min-width: 0;
+}
+
+.discussion h2,
+.controls,
+.comment header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.composer {
+  display: grid;
+  justify-items: end;
+  gap: 0.6rem;
+  margin-block: 1rem;
+}
+
+.composer textarea {
+  width: 100%;
+  padding: 0.75rem;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  resize: vertical;
+}
+
+.controls {
+  justify-self: start;
+}
+
+.thread,
+.notice {
+  padding-block: 1rem;
+  border-top: 1px solid color-mix(in srgb, currentColor 23%, transparent);
+}
+
+.comment p {
+  margin-block: 0.45rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.comment time,
+.muted,
+.notice time {
+  opacity: 0.72;
+  font-size: 0.85rem;
+}
+
+.replies {
+  margin-block: 0.5rem;
+  margin-inline-start: 0.35rem;
+  padding-inline-start: clamp(0.6rem, 2vw, 1.2rem);
+  border-inline-start: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+}
+
+.replies > section {
+  padding-block: 0.5rem;
+}
+
+.thread[data-highlight="true"],
+.replies [data-highlight="true"] {
+  outline: 1px solid color-mix(in srgb, currentColor 55%, transparent);
+  outline-offset: 0.25rem;
+}
+
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.notice a {
+  overflow-wrap: anywhere;
+}
+
+.notice time {
+  display: block;
+  margin-top: 0.35rem;
+}

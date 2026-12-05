@@ -12,11 +12,17 @@ export type Article = {
   title: string;
   summary: string;
   content: string;
+  legacyContentURL?: string;
   cover: string;
+  images?: string[];
+  canEditImages?: boolean;
+  privateImages?: boolean;
   tags: string[];
   author: User;
   likes: number;
   favorites: number;
+  liked?: boolean;
+  faved?: boolean;
   reads: number;
   minutes: number;
   level: "入门" | "进阶" | "实战" | "体系";
@@ -30,4 +36,5 @@ export type PublishDraft = {
   content: string;
   tags: string[];
   visibility: "public" | "private";
+  images?: string[];
 };

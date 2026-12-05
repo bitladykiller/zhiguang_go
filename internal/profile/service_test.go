@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/jmoiron/sqlx"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/pkg/errcode"
 )
@@ -26,7 +26,7 @@ func (r *mockRepo) Update(_ context.Context, id uint64, req *ProfilePatchRequest
 	return r.err
 }
 
-func (r *mockRepo) WithDB(_ sqlx.ExtContext) *Repository {
+func (r *mockRepo) WithDB(_ *gorm.DB) *Repository {
 	return nil
 }
 

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/jmoiron/sqlx"
+	"gorm.io/gorm"
 )
 
 type OutboxEvent struct {
@@ -18,18 +18,18 @@ type OutboxEvent struct {
 
 func RunInTx(
 	ctx context.Context,
-	db *sqlx.DB,
-	mutations func(tx *sqlx.Tx) error,
+	db *gorm.DB,
+	mutations func(tx *gorm.DB) error,
 	events []OutboxEvent,
 ) (err error) {
-	tx, txErr := db.BeginTxx(ctx, nil)
-	if txErr != nil {
-		return txErr
+	tx := db.WithContext(ctx).Begin()
+	if tx.Error != nil {
+		return tx.Error
 	}
 
 	defer func() {
 		if r := recover(); r != nil {
-			rbErr := tx.Rollback()
+			rbErr := tx.Rollback().Error
 			if rbErr != nil {
 				err = fmt.Errorf("outbox: panic: %v (rollback: %v, mutations original: %w)", r, rbErr, err)
 			} else {
@@ -39,30 +39,30 @@ func RunInTx(
 	}()
 
 	if err = mutations(tx); err != nil {
-		if rbErr := tx.Rollback(); rbErr != nil {
+		if rbErr := tx.Rollback().Error; rbErr != nil {
 			return fmt.Errorf("outbox: rollback after mutations error: %w (original: %v)", rbErr, err)
 		}
 		return err
 	}
 
 	for _, evt := range events {
-		payload, marshalErr := json.Marshal(evt.Payload)
-		if marshalErr != nil {
-			if rbErr := tx.Rollback(); rbErr != nil {
-				return fmt.Errorf("outbox: rollback after marshal error: %w (original: %w)", rbErr, marshalErr)
-			}
-			return fmt.Errorf("outbox: marshal event %s: %w", evt.EventType, marshalErr)
-		}
-		if _, execErr := tx.ExecContext(ctx,
-			"INSERT INTO outbox (id, aggregate_type, aggregate_id, type, payload) VALUES (?, ?, ?, ?, ?)",
-			evt.ID, evt.AggregateType, evt.AggregateID, evt.EventType, string(payload),
-		); execErr != nil {
-			if rbErr := tx.Rollback(); rbErr != nil {
+		if execErr := InsertEvent(ctx, tx, evt); execErr != nil {
+			if rbErr := tx.Rollback().Error; rbErr != nil {
 				return fmt.Errorf("outbox: rollback after exec error: %w (original: %v)", rbErr, execErr)
 			}
 			return execErr
 		}
 	}
 
-	return tx.Commit()
+	return tx.Commit().Error
+}
+
+func InsertEvent(ctx context.Context, tx *gorm.DB, evt OutboxEvent) error {
+	payload, err := json.Marshal(evt.Payload)
+	if err != nil {
+		return fmt.Errorf("outbox: marshal event %s: %w", evt.EventType, err)
+	}
+	return tx.WithContext(ctx).Exec("INSERT INTO outbox (id, aggregate_type, aggregate_id, type, payload) VALUES (?, ?, ?, ?, ?)",
+		evt.ID, evt.AggregateType, evt.AggregateID, evt.EventType, string(payload),
+	).Error
 }

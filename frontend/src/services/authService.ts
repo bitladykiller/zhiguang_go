@@ -6,9 +6,7 @@ import type {
   AuthUserResponse,
   IdentifierType,
   LoginInput,
-  RegisterInput,
-  SendCodeResponse,
-  VerificationScene
+  RegisterInput
 } from "@/types/auth";
 
 const STORAGE_KEY = "zhiguang.user";
@@ -85,18 +83,6 @@ export const authService = {
     }
   },
 
-  async sendCode(account: string, scene: VerificationScene): Promise<SendCodeResponse> {
-    return requestJson<SendCodeResponse>("/api/v1/auth/send-code", {
-      method: "POST",
-      auth: false,
-      body: JSON.stringify({
-        identifier: account,
-        identifier_type: inferIdentifierType(account),
-        scene
-      })
-    });
-  },
-
   async login(input: LoginInput): Promise<User> {
     const data = await requestJson<AuthResponse>("/api/v1/auth/login", {
       method: "POST",
@@ -119,7 +105,6 @@ export const authService = {
         identifier: input.account,
         identifier_type: inferIdentifierType(input.account),
         password: input.password,
-        code: input.code,
         agree_terms: true
       })
     });

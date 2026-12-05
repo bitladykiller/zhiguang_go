@@ -5,15 +5,15 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/jmoiron/sqlx"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/pkg/contextutil"
 )
 
 // DirectPollConsumer 将 outbox 表中的事件行轮询拉取出来交给 RowHandler 处理。
 type DirectPollConsumer struct {
-	db           *sqlx.DB
+	db           *gorm.DB
 	topicName    string
 	batchSize    int
 	pollInterval time.Duration
@@ -22,7 +22,7 @@ type DirectPollConsumer struct {
 }
 
 func NewDirectPollConsumer(
-	db *sqlx.DB,
+	db *gorm.DB,
 	topicName string,
 	batchSize int,
 	pollInterval time.Duration,
@@ -65,7 +65,7 @@ func (c *DirectPollConsumer) Start(ctx context.Context) {
 }
 
 func (c *DirectPollConsumer) pollOnce(ctx context.Context, query, deleteQuery string, lastID *uint64) error {
-	rows, err := c.db.QueryxContext(ctx, query, c.topicName, *lastID, c.batchSize)
+	rows, err := c.db.WithContext(ctx).Raw(query, c.topicName, *lastID, c.batchSize).Rows()
 	if err != nil {
 		return err
 	}
@@ -100,7 +100,7 @@ func (c *DirectPollConsumer) pollOnce(ctx context.Context, query, deleteQuery st
 				zap.Time("created_at", createdAt),
 			)
 		}
-		if _, err := c.db.ExecContext(ctx, deleteQuery, id); err != nil {
+		if err := c.db.WithContext(ctx).Exec(deleteQuery, id).Error; err != nil {
 			c.logWarn("delete outbox row failed", err)
 		}
 

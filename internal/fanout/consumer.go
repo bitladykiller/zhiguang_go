@@ -8,7 +8,6 @@ import (
 	"github.com/segmentio/kafka-go"
 	"go.uber.org/zap"
 
-	"github.com/zhiguang/app/internal/model"
 	"github.com/zhiguang/app/internal/outbox"
 )
 
@@ -148,7 +147,7 @@ func (h *publishRowHandler) HandleRow(ctx context.Context, row outbox.Row) error
 		return nil
 	}
 
-	event := &model.FanoutEvent{
+	event := &FanoutEvent{
 		PostID:    p.ID,
 		CreatorID: p.CreatorID,
 		CreatedAt: p.PublishedAt,

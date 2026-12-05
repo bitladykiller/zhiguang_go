@@ -118,6 +118,21 @@
   line-height: 2.1;
   letter-spacing: 0.015em;
   color: var(--moon-200);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.imageEditor,
+.gallery {
+  display: grid;
+  gap: 16px;
+}
+
+.gallery img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-xs);
 }
 
 .prose::first-letter {

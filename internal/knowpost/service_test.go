@@ -7,12 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhiguang/app/pkg/testutil"
+
 	"go.uber.org/zap"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/alicebob/miniredis/v2"
-	"github.com/jmoiron/sqlx"
 	"github.com/redis/go-redis/v9"
+	"gorm.io/gorm"
 
 	"github.com/zhiguang/app/internal/counter"
 	"github.com/zhiguang/app/pkg/config"
@@ -80,36 +82,6 @@ func TestKnowPostOutboxOp(t *testing.T) {
 	}
 	if got := knowPostOutboxOp("UnknownEvent"); got != "upsert" {
 		t.Errorf("op(unknown) = %q, want %q", got, "upsert")
-	}
-}
-
-func TestPublicURL(t *testing.T) {
-	cfg := &config.OssConfig{PublicDomain: "https://cdn.example.com", Folder: "knowpost"}
-	svc := &KnowPostService{ossCfg: cfg}
-	got := svc.publicURL("kp/abc/def.jpg")
-	want := "https://cdn.example.com/kp/abc/def.jpg"
-	if got != want {
-		t.Errorf("publicURL() = %q, want %q", got, want)
-	}
-}
-
-func TestPublicURL_TrailingSlash(t *testing.T) {
-	cfg := &config.OssConfig{PublicDomain: "https://cdn.example.com/", Folder: "kp"}
-	svc := &KnowPostService{ossCfg: cfg}
-	got := svc.publicURL("abc.jpg")
-	want := "https://cdn.example.com/abc.jpg"
-	if got != want {
-		t.Errorf("publicURL() = %q, want %q", got, want)
-	}
-}
-
-func TestPublicURL_NoDomain(t *testing.T) {
-	cfg := &config.OssConfig{Bucket: "my-bucket", Endpoint: "oss-cn-hangzhou.aliyuncs.com"}
-	svc := &KnowPostService{ossCfg: cfg}
-	got := svc.publicURL("a/b.jpg")
-	want := "https://my-bucket.oss-cn-hangzhou.aliyuncs.com/a/b.jpg"
-	if got != want {
-		t.Errorf("publicURL() = %q, want %q", got, want)
 	}
 }
 
@@ -343,7 +315,7 @@ func TestPublish_OutboxWriteFailure_Rollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	// 业务 Publish UPDATE 成功
@@ -351,14 +323,17 @@ func TestPublish_OutboxWriteFailure_Rollback(t *testing.T) {
 		WithArgs("published", sqlmock.AnyArg(), sqlmock.AnyArg(), uint64(1), uint64(42), "draft").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	// outbox INSERT 失败
+	mock.ExpectExec("INSERT INTO know_post_search_jobs").
+		WithArgs(uint64(1)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("INSERT INTO outbox").
 		WillReturnError(errors.New("outbox write failed"))
 	mock.ExpectRollback()
 
 	svc := &KnowPostService{
-		db:    sqlxDB,
+		db:    ormDB,
 		idGen: NewRealSnowflakeForTest(t),
-		repo:  NewKnowPostRepository(sqlxDB),
+		repo:  NewKnowPostRepository(ormDB),
 	}
 
 	err = svc.Publish(context.Background(), 42, 1)
@@ -379,7 +354,7 @@ func TestPublish_DBFailure_OutboxNotWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	sqlxDB := sqlx.NewDb(db, "sqlmock")
+	ormDB := testutil.GormDB(t, db)
 
 	mock.ExpectBegin()
 	// 业务 Publish UPDATE 失败（affected=0）
@@ -389,9 +364,9 @@ func TestPublish_DBFailure_OutboxNotWritten(t *testing.T) {
 	mock.ExpectRollback()
 
 	svc := &KnowPostService{
-		db:    sqlxDB,
+		db:    ormDB,
 		idGen: NewRealSnowflakeForTest(t),
-		repo:  NewKnowPostRepository(sqlxDB),
+		repo:  NewKnowPostRepository(ormDB),
 	}
 
 	err = svc.Publish(context.Background(), 42, 1)
@@ -438,8 +413,8 @@ func (r *captureDraftRepo) InsertDraft(ctx context.Context, post *KnowPost) erro
 	r.posts = append(r.posts, &cp)
 	return nil
 }
-func (r *captureDraftRepo) UpdateContent(ctx context.Context, post *KnowPost) (int64, error) {
-	return 0, nil
+func (r *captureDraftRepo) SaveContent(ctx context.Context, id, creatorID uint64, body string) (bool, error) {
+	return false, nil
 }
 func (r *captureDraftRepo) UpdateMetadata(ctx context.Context, post *KnowPost) (int64, error) {
 	return 0, nil
@@ -459,10 +434,10 @@ func (r *captureDraftRepo) SoftDelete(ctx context.Context, id, creatorID uint64)
 func (r *captureDraftRepo) FindDetailByID(ctx context.Context, id uint64) (*KnowPostDetailRow, error) {
 	return nil, nil
 }
-func (r *captureDraftRepo) ListFeedPublic(ctx context.Context, limit, offset int) ([]KnowPostFeedRow, error) {
+func (r *captureDraftRepo) ListFeedPublic(ctx context.Context, window feedWindow) ([]KnowPostFeedRow, error) {
 	return nil, nil
 }
-func (r *captureDraftRepo) ListMyPublished(ctx context.Context, userID uint64, limit, offset int) ([]KnowPostFeedRow, error) {
+func (r *captureDraftRepo) ListMyPublished(ctx context.Context, userID uint64, window feedWindow) ([]KnowPostFeedRow, error) {
 	return nil, nil
 }
 func (r *captureDraftRepo) ListIDsForBloom(ctx context.Context, lastID uint64, limit int) ([]uint64, error) {
@@ -474,7 +449,7 @@ func (r *captureDraftRepo) FindByIDs(ctx context.Context, ids []uint64) ([]KnowP
 func (r *captureDraftRepo) FindFeedRowsByIDs(_ context.Context, _ []uint64, _ []KnowPostVisibility) ([]KnowPostFeedRow, error) {
 	return nil, nil
 }
-func (r *captureDraftRepo) WithDB(db sqlx.ExtContext) Repo { return r }
+func (r *captureDraftRepo) WithDB(db *gorm.DB) Repo { return r }
 
 func TestCreateDraft_NoIdemKey(t *testing.T) {
 	srv := miniredis.RunT(t)
@@ -617,8 +592,8 @@ func (r *slowInsertRepo) InsertDraft(ctx context.Context, post *KnowPost) error 
 	time.Sleep(r.delay)
 	return r.inner.InsertDraft(ctx, post)
 }
-func (r *slowInsertRepo) UpdateContent(ctx context.Context, post *KnowPost) (int64, error) {
-	return r.inner.UpdateContent(ctx, post)
+func (r *slowInsertRepo) SaveContent(ctx context.Context, id, creatorID uint64, body string) (bool, error) {
+	return r.inner.SaveContent(ctx, id, creatorID, body)
 }
 func (r *slowInsertRepo) UpdateMetadata(ctx context.Context, post *KnowPost) (int64, error) {
 	return r.inner.UpdateMetadata(ctx, post)
@@ -638,11 +613,11 @@ func (r *slowInsertRepo) SoftDelete(ctx context.Context, id, creatorID uint64) (
 func (r *slowInsertRepo) FindDetailByID(ctx context.Context, id uint64) (*KnowPostDetailRow, error) {
 	return r.inner.FindDetailByID(ctx, id)
 }
-func (r *slowInsertRepo) ListFeedPublic(ctx context.Context, limit, offset int) ([]KnowPostFeedRow, error) {
-	return r.inner.ListFeedPublic(ctx, limit, offset)
+func (r *slowInsertRepo) ListFeedPublic(ctx context.Context, window feedWindow) ([]KnowPostFeedRow, error) {
+	return r.inner.ListFeedPublic(ctx, window)
 }
-func (r *slowInsertRepo) ListMyPublished(ctx context.Context, userID uint64, limit, offset int) ([]KnowPostFeedRow, error) {
-	return r.inner.ListMyPublished(ctx, userID, limit, offset)
+func (r *slowInsertRepo) ListMyPublished(ctx context.Context, userID uint64, window feedWindow) ([]KnowPostFeedRow, error) {
+	return r.inner.ListMyPublished(ctx, userID, window)
 }
 func (r *slowInsertRepo) ListIDsForBloom(ctx context.Context, lastID uint64, limit int) ([]uint64, error) {
 	return r.inner.ListIDsForBloom(ctx, lastID, limit)
@@ -650,4 +625,4 @@ func (r *slowInsertRepo) ListIDsForBloom(ctx context.Context, lastID uint64, lim
 func (r *slowInsertRepo) FindByIDs(ctx context.Context, ids []uint64) ([]KnowPostFeedRow, error) {
 	return r.inner.FindByIDs(ctx, ids)
 }
-func (r *slowInsertRepo) WithDB(db sqlx.ExtContext) Repo { return r }
+func (r *slowInsertRepo) WithDB(db *gorm.DB) Repo { return r }

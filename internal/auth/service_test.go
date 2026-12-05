@@ -8,7 +8,6 @@ import (
 
 	"github.com/zhiguang/app/pkg/config"
 	"github.com/zhiguang/app/pkg/errcode"
-	"github.com/zhiguang/app/pkg/httputil"
 )
 
 func TestValidateIdentifier_Phone(t *testing.T) {
@@ -51,18 +50,6 @@ func TestNormalizeIdentifier(t *testing.T) {
 	}
 	if got := normalizeIdentifier(IdentifierPhone, " 13800138000 "); got != "13800138000" {
 		t.Fatalf("expected trimmed phone, got: %s", got)
-	}
-}
-
-func TestEnsureVerificationSuccess(t *testing.T) {
-	if err := ensureVerificationSuccess(&VerificationCheckResult{Success: true}); err != nil {
-		t.Fatalf("expected nil for success, got: %v", err)
-	}
-	if err := ensureVerificationSuccess(&VerificationCheckResult{Success: false, Status: StatusNotFound}); err == nil {
-		t.Fatal("expected error for not found")
-	}
-	if err := ensureVerificationSuccess(&VerificationCheckResult{Success: false, Status: StatusTooManyAttempts}); err == nil {
-		t.Fatal("expected error for too many attempts")
 	}
 }
 
@@ -119,8 +106,8 @@ func TestErrors(t *testing.T) {
 }
 
 func TestValidateIdentifier_UnknownType(t *testing.T) {
-	if err := validateIdentifier("UNKNOWN", "test"); err != nil {
-		t.Fatalf("expected no error for unknown type, got: %v", err)
+	if err := validateIdentifier("UNKNOWN", "test"); err == nil {
+		t.Fatal("expected an error for unknown identifier type")
 	}
 }
 
@@ -130,25 +117,6 @@ func TestIdentifierExists_UnknownType(t *testing.T) {
 	if exists {
 		t.Fatal("expected false for unknown identifier type")
 	}
-}
-
-func TestEnsureVerificationSuccess_UnknownStatus(t *testing.T) {
-	err := ensureVerificationSuccess(&VerificationCheckResult{Success: false, Status: "UNKNOWN"})
-	if err == nil {
-		t.Fatal("expected error for unknown status")
-	}
-	appErr := httputil.ToAppError(err)
-	if appErr.Code != errcode.ErrCodeVerificationNotFound {
-		t.Fatalf("expected verification not found, got %d", appErr.Code)
-	}
-}
-
-func TestLogin_NoPasswordOrCode(t *testing.T) {
-	t.Skip("requires db connection")
-}
-
-func TestHandleSendCodeError(t *testing.T) {
-	t.Skip("method on *AuthService")
 }
 
 func TestAcquireRefreshSessionLock_NilRedis(t *testing.T) {

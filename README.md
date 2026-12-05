@@ -1,20 +1,18 @@
 # 知光平台 (ZhiGuang)
 
-知识获取与分享社区后端服务，基于 Go 实现。核心业务包括知文发布、关注关系、点赞收藏、全文搜索与 AI 增强能力。
+知识获取与分享社区后端服务，基于 Go 实现。核心业务包括知文发布、评论回复、站内通知、关注关系、点赞收藏和全文搜索。
 
 ## 技术栈
 
 | 组件 | 实现 |
 |------|------|
 | HTTP 框架 | Gin |
-| SQL 访问层 | sqlx |
-| 本地缓存 | freecache |
+| SQL 访问层 | GORM（MySQL） |
 | Redis 客户端 | go-redis/v9 |
 | 消息队列 | segmentio/kafka-go |
 | 搜索引擎 | go-elasticsearch v8 |
 | JWT 认证 | golang-jwt/v5 + bcrypt |
-| 对象存储 | aliyun-oss-go-sdk |
-| AI 服务 | HTTP 直调 DeepSeek/OpenAI 兼容接口 |
+| 对象存储 | S3 兼容接口，Compose 使用 MinIO |
 
 ## 后端结构
 
@@ -85,8 +83,7 @@
 cp .env.local.example .env.local
 ```
 
-`.env.local` 用于 MySQL、SMTP 等私密参数；LLM 的 API Key、地址和模型由启动脚本从
-CC Switch 的 Codex `model_providers.custom` 配置读取，不会写入该文件或版本库。
+`.env.local` 用于 MySQL 等本地参数。
 
 ```bash
 make dev-up
@@ -124,7 +121,7 @@ make db-init
 ./scripts/compose-up-local.sh up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch canal
 ```
 
-> 如果不需要异步投影能力，可以跳过 Canal：
+> 如果只需要搜索投影，可以跳过 Canal，搜索索引会轮询 MySQL 待办：
 > ```bash
 > ./scripts/compose-up-local.sh up -d mysql redis kafka kafka2 kafka3 zookeeper kafka-init elasticsearch
 > ```
@@ -154,7 +151,7 @@ cp config/config-local.yaml.example config/config-local.yaml
 
 > **配置对齐说明**：
 >
-> 1. **`${...}` 变量不会自动展开**：Go 应用的 `yaml.Unmarshal` **不会**展开 `${DB_PASSWORD:-root123}` 这类 shell 变量。`config/config-docker.yaml` 中的 `${...}` 语法仅供 Docker Compose 的 `environment` 字段使用。**本机运行必须使用 `config/config-local.yaml`**，其中密码直接写明文。
+> 1. Go 应用加载 YAML 时展开 `$VAR` 和 `${VAR}`。Docker Compose 在 `environment` 中为容器设置默认值。本机直接启动 Go 服务时使用 `config/config-local.yaml`。
 >
 > 2. **Canal 配置校验**：`canal.enabled=true` 时，配置校验要求 `canal.username` 和 `canal.password` 均非空。如果不需要 Canal 异步投影，请将 `canal.enabled` 设为 `false`。
 >
@@ -241,7 +238,7 @@ make dev-down   # 停止全部 Docker 服务
 - 如果再次出现长时间卡在 `apk add`，通常是 Docker Desktop 网络或镜像源连通性问题，不是 Go 编译本身的问题
 - Redis Stack 使用版本化命名卷。若旧的 Redis 数据卷来自更高版本，Compose 会保留旧卷并使用当前版本的新卷，避免因 RDB 格式不兼容而删数据；需要迁移旧缓存时应使用对应 Redis 版本导出后再导入。
 - Canal 使用 1.1.7 和版本化配置卷。若历史 Canal 元数据记住的 binlog 已被 MySQL 清理，Compose 会保留旧卷并让新实例从当前 binlog 位置订阅，避免 CDC 反复报错而无消息流转。
-- `make dev-up` 等 Compose 命令会经过 `scripts/compose-up-local.sh`。若 CC Switch 监听在宿主机 `127.0.0.1` 或 `localhost`，脚本会仅为容器启动改写为 `host.docker.internal`；外部 LLM 地址不会改写。Docker Desktop 与 Linux Docker 都通过 `host-gateway` 提供此别名。
+- `make dev-up` 等命令通过 `scripts/compose-up-local.sh` 加载 `.env.local`。
 
 ## 可选能力降级说明
 
@@ -249,23 +246,20 @@ make dev-down   # 停止全部 Docker 服务
 
 | 能力 | 必要配置项 | 降级接口 | 启动影响 |
 |------|-----------|----------|---------|
-| **搜索** | `elasticsearch.uris`、`elasticsearch.index_name` | `GET /api/v1/search?q=xxx`、`GET /api/v1/search/suggest?prefix=xxx` | 不阻塞，ES 查询接口返回 503 |
-| **LLM / RAG** | `llm.deepseek.api_key`、`llm.deepseek.base_url`、`llm.deepseek.model`、`llm.openai.api_key`、`llm.openai.base_url`、`elasticsearch.uris` | `POST /api/v1/knowposts/:id/description/suggest`、`POST /api/v1/knowposts/:id/rag/query` | 不阻塞，LLM 接口返回 503 |
-| **OSS 存储** | `oss.endpoint`、`oss.access_key_id`、`oss.access_key_secret`、`oss.bucket` | `POST /api/v1/storage/presign` | 不阻塞，存储接口返回 503 |
+| **搜索** | `elasticsearch.uris`、`elasticsearch.index_name` | `GET /api/v1/search?q=xxx`、`GET /api/v1/search/suggest?prefix=xxx` | 不阻塞，索引初始化在后台重试 |
+| **S3 对象存储** | `s3.endpoint`、`s3.access_key_id`、`s3.access_key_secret`、`s3.bucket` | 上传和下载签名 | 未配置时签名接口返回 503 |
 
-> 注意：`elasticsearch.uris` 在配置校验层是必填项（至少一个地址），但 ES 初始化失败后搜索/LLM 接口会降级为 503，主服务仍可启动。
+> 启用搜索时需配置 `elasticsearch.uris`。Elasticsearch 离线时，主服务仍可启动和发布知文，索引任务会保留在 MySQL。
 
 ## 后台 Runner 启动条件
 
 | Runner | 启动条件 | 职责 |
 |--------|----------|------|
-| `AggregationConsumer` | **始终启动**（依赖 Kafka reader） | 消费 `counter-events` 主题，内嵌 **dirty repairLoop** 从 Bitmap 修复 SDS |
 | `hotKeyRunner` | **始终启动** | HotKeyDetector 后台 flush 本地计数到 Redis |
-| `fanout.Consumer` | Kafka brokers 非空时启动 | 消费 `canal-outbox`，过滤 `KnowPostPublished` 后执行扩散 |
-| `canal.Bridge` | `canal.enabled=true` | 订阅 MySQL binlog，将 outbox 变更写入 `canal-outbox` topic |
-| `relationOutboxConsumer` | `canal.enabled=true` | 消费 `canal-outbox` 中关系类事件，投影 Redis ZSet + HIncrBy 用户计数 |
-| `searchOutboxConsumer` | `canal.enabled=true` 且 ES 可用 | 消费 `canal-outbox` 中知文类事件，回查 MySQL + 补计数后写入 ES |
-| `llmSummaryOutboxConsumer` | `canal.enabled=true` | 消费知文发布事件，以 `outbox.id` 幂等登记 `llm_summary_jobs`；不直接调用模型 |
+| `canal.Bridge` | Compose 下由独立 `canal-bridge` 服务运行 | 订阅 MySQL binlog，按业务键写入 `canal-outbox` |
+| `relationOutboxConsumer` | `canal.enabled=true` | 按当前 MySQL 关系重算计数，重放可重复执行 |
+| `searchOutboxConsumer` | `canal.enabled=true` 且已配置搜索 | 消费知文事件并唤醒索引任务 |
+| `knowpost-search-indexer` | 已配置搜索 | 每秒捞取已到期任务，按当前知文状态更新索引 |
 
 ## API 路由速查表
 
@@ -284,12 +278,10 @@ make dev-down   # 停止全部 Docker 服务
 
 | 方法 | 路径 | 说明 | 鉴权 |
 |------|------|------|------|
-| POST | `/api/v1/auth/send-code` | 发送验证码 | 公开 |
-| POST | `/api/v1/auth/register` | 注册 | 公开 |
-| POST | `/api/v1/auth/login` | 登录 | 公开 |
+| POST | `/api/v1/auth/register` | 使用邮箱或手机号及密码注册 | 公开 |
+| POST | `/api/v1/auth/login` | 密码登录 | 公开 |
 | POST | `/api/v1/auth/refresh` | 刷新令牌 | 公开 |
 | POST | `/api/v1/auth/logout` | 登出 | 公开 |
-| POST | `/api/v1/auth/reset-password` | 重置密码 | 公开 |
 | GET | `/api/v1/auth/me` | 当前用户信息 | 需登录 |
 
 ### KnowPost 知文
@@ -297,15 +289,15 @@ make dev-down   # 停止全部 Docker 服务
 | 方法 | 路径 | 说明 | 鉴权 |
 |------|------|------|------|
 | POST | `/api/v1/knowposts/draft` | 创建草稿 | 需登录 |
-| PUT | `/api/v1/knowposts/:id/content` | 确认正文 | 需登录 |
+| PUT | `/api/v1/knowposts/:id/content` | 保存正文，JSON 字段为 `body` | 仅作者 |
 | PUT | `/api/v1/knowposts/:id/metadata` | 编辑元数据 | 需登录 |
 | POST | `/api/v1/knowposts/:id/publish` | 发布知文 | 需登录 |
 | PUT | `/api/v1/knowposts/:id/top` | 置顶/取消置顶 | 需登录 |
 | PUT | `/api/v1/knowposts/:id/visibility` | 修改可见性 | 需登录 |
 | DELETE | `/api/v1/knowposts/:id` | 删除知文 | 需登录 |
 | GET | `/api/v1/knowposts/:id` | 知文详情 | 可选登录 |
-| GET | `/api/v1/knowposts/feed/public` | 公共 Feed | 可选登录 |
-| GET | `/api/v1/knowposts/feed/mine` | 我自己发布的内容 | 需登录 |
+| GET | `/api/v1/knowposts/feed/public` | 公共 Feed，支持 `cursor` | 可选登录 |
+| GET | `/api/v1/knowposts/feed/mine` | 我自己发布的内容，支持 `cursor` | 需登录 |
 | GET | `/api/v1/knowposts/feed/home` | 关注流（游标分页：`cursor` 不透明回传，`next_cursor` 取下一页） | 需登录 |
 
 ### Counter 计数
@@ -352,13 +344,6 @@ make dev-down   # 停止全部 Docker 服务
 |------|------|------|------|
 | POST | `/api/v1/storage/presign` | 获取预签名 URL | 需登录 |
 
-### LLM / RAG
-
-| 方法 | 路径 | 说明 | 鉴权 |
-|------|------|------|------|
-| POST | `/api/v1/knowposts/:id/description/suggest` | 摘要建议 | 需登录 |
-| POST | `/api/v1/knowposts/:id/rag/query` | RAG 查询 | 需登录 |
-
 ### 非业务端点
 
 | 方法 | 路径 | 说明 |
@@ -377,80 +362,36 @@ make dev-down   # 停止全部 Docker 服务
 ```
 MySQL binlog -> Canal Server -> Kafka (canal-outbox) -> relation outbox consumer
                                                       -> search outbox consumer
-                                                      -> llm summary outbox consumer -> llm_summary_jobs
 ```
 
 - **Canal Server**：通过 `docker-compose.yml` 中的自定义 Docker 镜像运行，订阅 `zhiguang.outbox` 表，
   监控 INSERT 事件（毫秒级精度），将行级变更序列化为 JSON 后投递到 Kafka topic `canal-outbox`
-- **relation outbox consumer**：消费 `canal-outbox` 中的关系类事件，投影 Redis ZSet，并在消费端 **HIncrBy** 用户 following/follower 展示数（**不经** `counter-events`）
-- **search outbox consumer**：消费 `canal-outbox` 中的 knowpost 类事件，回查 MySQL + 补计数后同步 Elasticsearch
-- **llm summary outbox consumer**：只消费 `KnowPostPublished`，把 `outbox.id` 作为 `source_event_id` 写入摘要任务表。Kafka 至少一次重投会命中主键而不创建重复任务；该消费者只登记任务，正文读取和实际模型调用由后续工作器处理。
+- **relation outbox consumer**：收到关系事件后，从 MySQL 重算双方的当前关注数和粉丝数，使用版本号防止并发刷新覆盖新结果。
+- **search outbox consumer**：消费 `canal-outbox` 中的知文事件，唤醒搜索索引工作器。
 
-当 `canal.enabled=false` 时，不会启动上述 outbox 消费者与 Canal Bridge，应用仍可正常提供 API 服务（仅丢失异步投影能力）。
+当 `canal.enabled=false` 时，搜索工作器仍按秒扫描 MySQL 待办。关系和搜索的 Kafka 消费者随 Canal 一起停用。
 
-信息流扩散采用**推拉结合**，事件复用 `canal-outbox`：
+消费者在业务处理或死信持久化成功后提交 Kafka 位点。关系和搜索消费者的死信可以通过 `go run ./cmd/replay-outbox -config config/config-local.yaml -group search-index-consumer -partition 0 -offset 42` 重放，关系组名为 `relation-outbox-consumer`。Compose 的 MySQL binlog、Outbox 行和新建 Kafka Outbox 主题均默认保留七天。已有 Kafka 主题可用 `kafka-configs` 核对和调整保留期。超过保留期的故障需要从业务库或备份恢复投影。
 
-- 普通作者（粉丝数 < `fanout.celebrity_threshold`）→ **推**：发帖时写入每个粉丝的 `timeline:{fanID}`
-- 大 V（粉丝数 ≥ 阈值）→ **拉**：只写 `authorbox:{authorID}`，由读者在读取时拉取
-- 读首页 = 收件箱 ⊕ 所关注大 V 的发件箱，归并去重后按时间倒序分页
+多实例部署设置 `canal.external_bridge: true`，按 Canal destination 部署一个独立 Bridge。Compose 已配置该模式。本机单进程启动可保留内置 Bridge。
 
-这样写侧扇出被配置阈值封死，读侧成本被「读者关注的大 V 数」封死，两者都不再随用户行为无界增长。
-事件与业务写入同事务，投递保证与搜索投影一致。
+### Feed 分页
 
-### 计数器修复机制
+公共和个人 Feed 首次请求可省略 `cursor`，连续翻页回传 `next_cursor`。旧 `page` 请求最多到第 1000 页。公共 Feed 按发布时间和 ID 排序，个人 Feed 先按置顶状态，再按创建时间和 ID 排序。
 
-计数系统采用 **Bitmap（位图） + SDS（结构化数据快照）** 双存储设计：
+关注流优先合并 Redis 收件箱和大 V 发件箱，再批量校验当前关注关系和知文可见性。候选不足或读取失败时，使用有并发上限的 MySQL 查询。查询先扫游标之后最近的 `16 × (size + 1)` 条已发布知文，匹配不足时再按作者取候选。两条路径使用相同的时间和 ID 游标。详见 [关注流设计](docs/modules/14-信息流扩散-读扩散写扩散与推拉结合.md)。
 
-| 数据结构 | 作用 | Redis 键前缀 |
-|---------|------|------------|
-| Bitmap | 位图权威数据源，记录每个用户对每个实体的点赞/收藏状态 | `bm:{metric}:{entityType}:{entityID}:{chunk}` |
-| SDS | 位图的聚合快照（点赞数/收藏数），用于快速查询 | `cnt:{entityType}:{entityID}` |
-| Dirty Set | 标记 SDS 可能不一致的实体，触发修复 | `repair:counter:dirty` |
+### 点赞收藏计数
 
-**正常路径**：
+点赞、取消和收藏命令写入 Kafka `engagement-commands-v1`，等待副本确认后返回 HTTP 202。客户端可复用 `operation_id` 重试。详情按钮立即反馈，同一按钮串行提交，确认不明时保留请求供重试。
 
-```
-用户点赞 -> Lua toggle 位图 -> 发布 CounterEvent 到 Kafka counter-events
-                              -> AggregationConsumer 批量聚合
-                              -> flush delta 到 cnt:* SDS
-```
+各 Kafka 分区独立消费，分区内每批最多 500 条命令，收集窗口为 100 毫秒。MySQL 同事务提交最终关系、计数净变化、操作回执和处理位点，随后确认 Kafka 位点，再尽力更新 Redis 短缓存。坏消息随处理位点入死信表，位点缺口暂停该分区。用户状态和点赞人列表直接查询 MySQL。Kafka 默认保留七天，积压时间须小于保留期。分区数量在切换后保持固定，同一实体的操作依赖稳定的分区映射。
 
-**异常修复路径**：
-
-- 当 Kafka 发布失败或 flush/commit 失败时，实体被加入 **Dirty Set**，并尽量写入 MySQL `counter_failed_messages`
-- **Repair Loop** 挂在 **AggregationConsumer 同进程**，`repair.Enabled` 时周期扫描 Dirty Set：
-  1. 尝试获取全局 leader 锁 `lock:counter:repair`（避免多实例同时修复）
-  2. 对每个 Dirty Member 从位图 BITCOUNT 重建绝对值并覆盖 SDS
-  3. 失败时按策略退避/限流
-- 失败表另有 `ReplayFailedMessages` 可对 pending 记录做绝对值重建
-
-**水位线幂等**：
-
-- Kafka 消费者的每个 partition 通过 Redis 键 `counter:applied-offset:{groupID}:{topic}:{partition}` 记录已应用的 offset
-- 同一批消息内用 Lua 脚本 `applyPartitionBatchLua` 原子执行：
-  - 跳过 offset <= 已水位线的消息
-  - 检测 offset 连续性（不允许空洞）
-  - 只有所有校验通过后才写入 cnt:*
-- 这保证了多实例并发消费时不会重复应用同一条消息
+存量升级先停止旧版点赞和收藏写入，并备份 Redis。启动新版前创建主题，Compose 由 `kafka-init` 创建 6 分区、3 副本、最小同步副本数为 2 的主题。首次启动读取原 Redis 位图，导入关系和已有时间索引，生成计数后接流量。没有历史时间的记录保留时间戳 0。等导入成功后再切换流量。
 
 ### 热 Key 检测
 
-知文缓存系统（`knowpost` 模块）采用三级缓存 + 热 Key 自动延长机制：
-
-| 缓存层级 | 实现 | 默认 TTL（可在 `knowpost.feed_cache` / `knowpost.detail_cache` 调整） |
-|---------|------|---------|
-| L1 | freecache（进程内，约 50ns 响应） | 公共 Feed 15s，我的 Feed 30s，详情 60s |
-| L2 | Redis（Feed 为碎片缓存，详情为整页） | ID 列表 60s+jitter，条目碎片 60s+jitter，详情 60s+jitter |
-| L3 | MySQL（权威数据源） | — |
-
-**详情读路径的 L1 已能真正零 Redis IO**：缓存键里编码了版本号，因此「读 L1」必须先「知道版本号」。
-早期实现每次都去 Redis 取版本号，导致 L1 命中也要付一次网络往返，进程内缓存名存实亡
-（再加上前置的 Bloom 查询与每次命中都执行的 TTL 延长 Lua，一次 L1 命中要 3 次 Redis 往返）。
-现在版本号有进程内短缓存（`knowpost.detail_cache.version_cache_ttl_seconds`，默认 2 秒，设为负数可关闭），
-Bloom 检查移到 L1/L2 都未命中之后（命中即证明存在，且扫号攻击的成本完全不变），
-冷键跳过 TTL 延长。
-
-**L1 公共 Feed 缓存只存「公共视图」**：`feed:public:{size}:{page}:v{layout}:{version}` 这个键不含用户 ID，是全体用户共享的一份数据。因此缓存中**不得**包含 `liked` / `faved` 这类用户维度字段——它们由 `withUserState` 在每次读出后即时叠加。若把某个用户的状态写进共享缓存，后续命中该键的其他用户就会读到别人的点赞收藏状态。
+知文详情和公共 Feed 首屏使用 Redis 共享缓存。详情和各类 Feed 的回源上限分别为每进程 16 和 8 个并发请求。相同共享键的回源在进程内合并，跨进程争锁后短时等待已有请求回填。私人详情由各请求单独检查访问权限。
 
 **HotKeyDetector 工作原理**（`internal/cache/hotkey.go`）：
 
@@ -468,7 +409,6 @@ Bloom 检查移到 L1/L2 都未命中之后（命中即证明存在，且扫号�
 
 - TTL 延长统一走 Lua 脚本，语义为**只增不减**（仅当键存在且当前 TTL 小于目标值才 EXPIRE），多实例并发延长不会互相把 TTL 改短。
 - 热度等级缓存（`levels`）**按窗口整体重建**而非累加：每轮 flush 用本轮观测结果整体替换，本轮无流量则清空。这样既让降温的键自动退出热点集合，也使其规模始终受 `max_local_keys` 约束，不会随内容总量无上界增长。
-- 列表场景使用 `TTLForPublicBatch` 批量定级：本地等级缓存未命中的键合并为**一次** MGET，TTL 延长合并为**一次** EVAL，整页无热点时零 Redis 往返。避免逐条 `EXISTS + EVAL` 在 L1 命中路径上产生上百次串行往返。
 
 ### 点赞者列表（`internal/counter/likers.go`）
 
@@ -485,8 +425,8 @@ Bloom 检查移到 L1/L2 都未命中之后（命中即证明存在，且扫号�
 - ZSET 的 **score** 取自 Redis 服务端 `TIME`，而非应用进程时钟——多实例部署时进程时钟有偏差，用本地时间会让窗口边界抖动。
 - ZSET 的 **member 逐请求唯一**（进程随机前缀 + 进程内原子自增）。这一点是限流能否成立的关键：`ZADD` 对相同 member 只更新 score 而不新增元素，若把时间戳同时当作 score 和 member，同一毫秒内的并发请求会互相覆盖，`ZCARD` 永远只记 1，突发流量可以完全绕过限流。
 - 响应头 `X-RateLimit-Limit` / `X-RateLimit-Remaining` 反映真实余量；被拒时额外返回 `Retry-After`。
-- 超限后若 `ban_duration_ms > 0`，该 IP 进入封禁名单 `ratelimit:ban:{ip}`。
-- Redis 故障时 **fail-open**（放行并告警），避免限流组件自身的可用性问题演变成整站不可用。
+- 超限后若 `ban_duration_ms > 0`，该 IP 进入封禁名单 `ratelimit:ban:{ip}`，封禁期间 `Retry-After` 随剩余时间递减。
+- Redis 限流调用超过 100 毫秒或失败时，使用进程级令牌桶。通过 `rate_limit.fallback_per_second` 调整预算，缺省为 100，耗尽后返回 429。
 
 ## 系统架构
 
@@ -510,7 +450,6 @@ flowchart TB
     E --> I[Relation 关注关系]
     E --> J[Search 搜索]
     E --> K[Storage 对象存储]
-    E --> L[LLM / RAG]
 
     F --> M[(MySQL)]
     G --> M
@@ -528,12 +467,12 @@ flowchart TB
     R --> T[(Elasticsearch)]
     S --> N
 
-    H --> U[Kafka counter-events]
+    H --> U[Redis 点赞收藏计数]
     U --> V[计数聚合消费者]
     V --> N
 ```
 
-HTTP 主链路只做强相关业务写入，搜索索引、关系缓存、Feed 扩散等派生数据通过 outbox + Canal + Kafka 异步同步。MySQL 保存强一致真值，Redis 和 ES 只做缓存或投影，出了问题可以回源或重建。
+搜索索引读取 MySQL 中的持久任务，Canal 和 Kafka 加速唤醒。关系计数消费 Outbox 事件。
 
 ### 一次请求的通用生命周期
 
@@ -566,13 +505,23 @@ sequenceDiagram
 | 数据 | 真值位置 | 派生 / 缓存位置 | 为什么这样分 |
 |------|----------|-----------------|--------------|
 | 用户资料 | MySQL `users` | Redis token / 当前用户响应 | 用户信息需要持久化和唯一约束 |
-| 知文内容 | MySQL `know_posts` | freecache、Redis、ES | 内容以 MySQL 为准，缓存和搜索可重建 |
+| 知文内容 | MySQL `know_posts` 和 `know_post_contents` | Redis、ES | 详情查询正文，Feed 查询元数据 |
 | 关注关系 | MySQL `following` / `follower` | Redis ZSet | 双表保证双向查询，ZSet 提高列表读取速度 |
 | 点赞收藏状态 | Redis Bitmap | Redis Hash `cnt:*` | Bitmap 是用户状态真值，Hash 是计数快照 |
 | 搜索索引 | MySQL 回查生成 | Elasticsearch | ES 只服务检索，不作为业务真值 |
 | 异步事件 | MySQL `outbox` | Kafka topic | 事件和业务写入同事务，消息链路可恢复 |
 
 ### 核心业务链路
+
+#### MinIO 对象存储
+
+Compose 启动 `minio` 和 `minio-init`，在持久化卷中创建私有桶 `zhiguang-media`。本机默认使用 `http://localhost:9000`，可在 `.env.local` 设置 `MINIO_ROOT_USER`、`MINIO_ROOT_PASSWORD` 和 `S3_BUCKET`。签名绑定浏览器访问的主机和端口。部署到另一地址时，修改 `S3_ENDPOINT`、端口绑定和 `MINIO_CORS_ORIGINS`。
+
+`POST /api/v1/storage/presign` 接收 `file_name`、`content_type` 和可选的 `folder`。用响应中的 `upload_url` 和 `headers` 发起 PUT，业务引用使用 `object_key`。上传者可以调用 `GET /api/v1/storage/download?object_key=...` 获取限时下载地址。上传签名绑定 Content-Type，私有桶保持匿名访问关闭。
+
+知文正文由 `PUT /api/v1/knowposts/:id/content` 写入 MySQL，上限为 256 KiB。已有文章若没有 MySQL 正文，详情保留原 `content_url`。原链接要继续可用，文件需要仍在原桶或另行迁移。
+
+作者可以在创作页和「我的已发布」上传或更换知文图片。第一张用作封面，其余显示在正文下方。上传接口接收 JPG、PNG、WebP 或 GIF，每张最多 8 MiB。图片存入私有桶，通过知文接口按文章可见性读取。`s3.internal_endpoint` 可指定服务端访问桶的地址，Compose 默认使用 `http://minio:9000`。
 
 #### 发布知文
 
@@ -581,39 +530,37 @@ flowchart TD
     A[用户创建草稿] --> B[雪花算法生成知文ID]
     B --> C[MySQL 写草稿]
     C --> D[CF.ADD 写入存在性过滤器]
-    D --> E[客户端直传正文到 OSS]
-    E --> F[确认内容元数据]
+    D --> E[提交正文]
+    E --> F[写入 MySQL 正文表和 Outbox]
     F --> G[编辑标题 / 标签 / 描述]
     G --> H[发布知文]
     H --> I[事务内更新 know_posts]
     I --> J[事务内写 outbox]
-    J --> K[提交事务]
+    J --> P[事务内登记搜索索引任务]
+    P --> K[提交事务]
     K --> L[失效详情和 Feed 缓存]
     L --> M[Canal 捕获 outbox 变更]
-    M --> N[Kafka 投递给搜索 / 关系 / Feed 下游]
+    M --> N[Kafka 唤醒搜索工作器]
+    K --> O[搜索工作器也定时扫描待办]
 ```
 
-设计点：内容写库和 outbox 同事务，避免“内容发布成功但搜索永远搜不到”；缓存失效使用版本号和碎片失效，避免多实例本地缓存广播复杂度。
+内容与 Outbox 同事务写入，提交后更新共享缓存版本号。
 
 #### 读取知文详情
 
 ```mermaid
 flowchart TD
-    A[请求详情] --> B{CF.EXISTS}
-    B -->|一定不存在| C[直接 404]
-    B -->|可能存在或故障放行| D{L1 freecache}
-    D -->|命中| E[解析详情]
-    D -->|未命中| F{L2 Redis}
-    F -->|NULL| C
-    F -->|命中| G[回写 L1]
-    F -->|未命中| H[抢 Redis 分布式锁]
-    H --> I[double check Redis]
-    I -->|已回填| G
+    A[请求详情] --> F{Redis 详情缓存}
+    F -->|NULL| C[返回 404]
+    F -->|命中| M[补齐计数和用户状态]
+    F -->|未命中| B{存在性过滤}
+    B -->|一定不存在| C
+    B -->|继续查询| H[获取分布式锁]
+    H --> I[再次读 Redis]
+    I -->|已回填| M
     I -->|仍未命中| J[MySQL 回源]
     J -->|不存在| K[写 NULL 哨兵]
-    J -->|存在| L[写 Redis 和 L1]
-    E --> M[补齐实时计数和用户态]
-    G --> M
+    J -->|存在| L[回填 Redis]
     L --> M
     M --> N[返回详情]
 ```
@@ -624,19 +571,12 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[用户点赞] --> B[定位 Bitmap 分片和 bit offset]
-    B --> C[Lua 原子切换状态]
-    C --> D{状态是否变化}
-    D -->|否| E[返回 changed=false]
-    D -->|是| F[构造 CounterEvent]
-    F --> G[写 Kafka counter-events]
-    G -->|成功| H[异步消费者批量折叠到 cnt Hash]
-    G -->|失败| I[记录失败并标记 dirty]
-    H --> J[读侧直接查 cnt:*]
-    I --> K[repair loop 从 Bitmap 重建 SDS]
+    A[用户点击] --> B[界面即时更新]
+    A --> C[Kafka 写入确认]
+    C --> D[返回 HTTP 202]
+    C --> E[MySQL 批量提交关系与计数]
+    E --> F[刷新 Redis 计数缓存]
 ```
-
-设计点：Bitmap 保存“谁点过”的状态真值，计数 Hash 是派生快照。即使 Kafka 或聚合失败，也可以从 Bitmap 重新计算绝对值修复。
 
 #### 关注 / 取关
 
@@ -649,8 +589,8 @@ flowchart TD
     E --> F[提交后删除相关缓存]
     F --> G[Canal -> Kafka]
     G --> H[Relation Consumer]
-    H --> I[更新 Redis ZSet 关注 / 粉丝投影]
-    H --> J[更新用户关注数 / 粉丝数]
+    H --> I[从 MySQL 重算关注数和粉丝数]
+    I --> J[按版本更新 Redis 计数]
 ```
 
 设计点：MySQL 双表是真值，Redis ZSet 是列表读优化。单条关系判断直查库，避免缓存复杂度高于收益。
@@ -659,31 +599,31 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[知文发布 / 更新 / 删除] --> B[outbox 事件]
-    B --> C[Canal 捕获]
-    C --> D[Kafka canal-outbox]
-    D --> E[Search Consumer]
-    E --> F[解析 outbox payload]
-    F --> G{操作类型}
-    G -->|delete| H[ES 文档标记 deleted]
-    G -->|upsert| I[回查 MySQL + users]
-    I --> J[读取计数快照]
-    J --> K[构建 ES 文档]
-    K --> L[IndexDocument 写入 ES]
+    A[知文发布 / 更新 / 删除] --> B[同事务更新索引任务]
+    A --> C[同事务写入 Outbox]
+    C --> D[Canal 与 Kafka]
+    D --> E[唤醒索引工作器]
+    B --> F[每秒扫描到期任务]
+    E --> G[回查最新知文及正文]
+    F --> G
+    G --> H[按版本批量写入 Elasticsearch]
+    H --> I[完成该版本的任务]
 ```
 
-设计点：投影时回查主库，而不是完全相信事件 payload，这样 ES 文档字段可以统一由当前真值生成，避免事件格式演进导致旧字段缺失。
+公开知文在索引处理后随 Elasticsearch 刷新进入搜索结果。任务按知文合并，写入失败或领取后宕机时约 10 秒后可再次领取。外部版本号防止较旧的写入覆盖更新后的索引，完成操作只更新当前任务版本。迁移会为已有知文登记一次补索引任务，正文缺失的历史知文仍可按标题或摘要检索。
 
-#### LLM 摘要任务登记
+工作器通过 `FOR UPDATE SKIP LOCKED` 分批领取、批量回查和 Bulk 写入。运行 `./scripts/compose-up-local.sh exec -T app ./rebuild-search -config config/config-docker.yaml` 可从 MySQL 重建物理索引。回填期间同步增量，校验后切换搜索别名。详见 [重建流程](docs/modules/07-搜索投影模块.md#b8-全量重建索引)。
 
-```mermaid
-flowchart LR
-    A[发布事务] --> B[outbox: KnowPostPublished]
-    B --> C[Canal]
-    C --> D[Kafka canal-outbox]
-    D --> E[LLM Summary Consumer]
-    E --> F{source_event_id = outbox.id}
-    F --> G[(llm_summary_jobs)]
+#### 本地双实例部署
+
+```bash
+./scripts/compose-up-local.sh ha up -d --build
 ```
 
-设计点：消费者先将任务写入 MySQL，再提交 Kafka offset。`source_event_id` 是任务表主键，而不是帖子 ID，因此同一 Kafka 消息重放、进程崩溃后的重复消费都会被数据库唯一约束吸收。当前阶段不让消费者请求 `content_url`，避免 SSRF；确定受控正文来源后再由任务工作器领取 `pending` 任务并调用 LLM。
+此模式需要 Docker Compose 2.24.4 或更新版本。Nginx 在 `http://localhost` 提供统一入口。MySQL 为一主两只读副本，Elasticsearch 为三节点集群，知文索引每个主分片有两个副本。Redis 使用一主两副本和三个 Sentinel，Kafka 使用三个 Broker。后续更新使用同一组 Compose 文件，保留各节点数据卷和复制关系。详见 [启动装配与生命周期](docs/modules/01-启动装配与生命周期.md#34-双实例部署与故障边界)。
+
+应用启动与 `make db-init` 共用 `db/migrations/`。启动备份服务前，在 `.env.local` 配置独立对象存储，然后运行 `./scripts/compose-up-local.sh backup up -d --build`。详见 [MySQL 备份与恢复操作手册](docs/MySQL备份与恢复操作手册.md)和 [MySQL 分钟级备份与恢复设计](docs/MySQL分钟级备份与恢复设计.md)。
+
+视频上传的前后端职责、并发约束和故障复验见 [视频分片上传设计](docs/视频分片上传设计.md)。
+
+评论分页、通知投影和多实例并发处理见 [知文评论与站内通知设计](docs/知文评论与站内通知设计.md)。

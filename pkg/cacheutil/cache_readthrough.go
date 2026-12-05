@@ -19,31 +19,8 @@ import (
 	"github.com/zhiguang/app/pkg/redislock"
 )
 
-// CacheReadThrough 封装「锁 → 双重检查缓存 → 回源」的通用模式。
-//
-// 用于任何需要防止缓存击穿的读取场景。
-//
-// 类型参数：
-//   - T: 缓存值类型
-//
-// 参数：
-//   - ctx: 请求上下文
-//   - rdb: Redis 客户端
-//   - lockKey: 分布式锁的 key
-//   - lockOpts: 锁策略（TTL、续约间隔、操作超时）
-//   - retryInterval: 抢锁失败后的重试等待时间
-//   - checkCache: 检查缓存是否命中，返回 (result, hit, error)
-//   - missHandler: 缓存未命中时的回源逻辑，返回 (result, error)
-//
-// 返回值：
-//   - T: 缓存命中或回源得到的结果
-//   - error: 锁获取失败、缓存检查失败或回源失败时返回
-//
-// 锁策略：
-//   - 使用 TryAcquire 非阻塞抢锁，带有自动续约（watchdog）
-//   - 抢锁失败时先检查缓存（可能已被其他实例回填），命中则直接返回
-//   - 抢锁成功后再次检查缓存（双重检查），命中则释放锁返回
-//   - 仍未命中则调用 missHandler 回源
+// CacheReadThrough 用可续租的锁合并并发回源。
+// 等待锁和取得锁后都会再查缓存，避免重复回源。
 func CacheReadThrough[T any](
 	ctx context.Context,
 	rdb *redis.Client,

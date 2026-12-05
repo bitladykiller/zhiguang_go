@@ -1,6 +1,14 @@
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$schema = Join-Path $repoRoot "db\schema.sql"
-
-Get-Content -LiteralPath $schema -Raw | docker compose exec -T mysql mysql -uroot -proot123 zhiguang
+Push-Location $repoRoot
+try {
+    docker compose --env-file .env.local up -d --wait mysql
+    if ($LASTEXITCODE -ne 0) { throw "MySQL startup failed" }
+    docker compose --env-file .env.local build app
+    if ($LASTEXITCODE -ne 0) { throw "Migration command build failed" }
+    docker compose --env-file .env.local run --rm --no-deps app -config config/config-docker.yaml -migrate-only
+    if ($LASTEXITCODE -ne 0) { throw "Database migration failed" }
+} finally {
+    Pop-Location
+}

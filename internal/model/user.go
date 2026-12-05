@@ -5,18 +5,18 @@ import "time"
 
 // User 映射到 users 表，是 auth 和 profile 两模块共享的用户模型。
 type User struct {
-	ID           uint64     `db:"id" json:"id"`
-	ZgID         *string    `db:"zg_id" json:"zg_id,omitempty"`
-	Phone        *string    `db:"phone" json:"phone,omitempty"`
-	Email        *string    `db:"email" json:"email,omitempty"`
-	PasswordHash *string    `db:"password_hash" json:"-"`
-	Nickname     string     `db:"nickname" json:"nickname"`
-	Avatar       *string    `db:"avatar" json:"avatar,omitempty"`
-	TagsJSON     *string    `db:"tags_json" json:"tags_json,omitempty"`
-	Birthday     *time.Time `db:"birthday" json:"birthday,omitempty"`
-	Gender       *string    `db:"gender" json:"gender,omitempty"`
-	Bio          *string    `db:"bio" json:"bio,omitempty"`
-	School       *string    `db:"school" json:"school,omitempty"`
-	CreatedAt    time.Time  `db:"created_at" json:"created_at"`
-	UpdatedAt    time.Time  `db:"updated_at" json:"updated_at"`
+	ID           uint64     `gorm:"column:id" json:"id"`
+	ZgID         *string    `gorm:"column:zg_id" json:"zg_id,omitempty"`
+	Phone        *string    `gorm:"column:phone" json:"phone,omitempty"`
+	Email        *string    `gorm:"column:email" json:"email,omitempty"`
+	PasswordHash *string    `gorm:"column:password_hash" json:"-"`
+	Nickname     string     `gorm:"column:nickname" json:"nickname"`
+	Avatar       *string    `gorm:"column:avatar" json:"avatar,omitempty"`
+	TagsJSON     *string    `gorm:"column:tags_json" json:"tags_json,omitempty"`
+	Birthday     *time.Time `gorm:"column:birthday" json:"birthday,omitempty"`
+	Gender       *string    `gorm:"column:gender" json:"gender,omitempty"`
+	Bio          *string    `gorm:"column:bio" json:"bio,omitempty"`
+	School       *string    `gorm:"column:school" json:"school,omitempty"`
+	CreatedAt    time.Time  `gorm:"column:created_at" json:"created_at"`
+	UpdatedAt    time.Time  `gorm:"column:updated_at" json:"updated_at"`
 }

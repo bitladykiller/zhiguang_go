@@ -2,7 +2,7 @@
 
 GOCACHE ?= $(CURDIR)/.gocache
 GO := env GOCACHE=$(GOCACHE) go
-COMPOSE := ./scripts/compose-up-local.sh
+COMPOSE := ./scripts/compose-up-local.sh $(MODE)
 
 BINARY_NAME=bin/zhiguang-server
 CONFIG ?= config/config-local.yaml
@@ -64,7 +64,9 @@ dev-logs:
 
 # Initialize the MySQL schema inside the running mysql container
 db-init:
-	$(COMPOSE) exec -T mysql sh -lc 'mysql -uroot -p"$$MYSQL_ROOT_PASSWORD" zhiguang' < db/schema.sql
+	$(COMPOSE) up -d --wait mysql
+	$(COMPOSE) build app
+	$(COMPOSE) run --rm --no-deps app -config config/config-docker.yaml -migrate-only
 
 # Generate local RS256 JWT keys used by config/config-local.yaml
 gen-jwt-keys:
