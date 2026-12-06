@@ -3,6 +3,7 @@ package mysqlbackup
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -10,24 +11,57 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-type server struct{ address, user, password string }
+type server struct{ address, user, password, expectedUUID string }
 
 func mysqlServer(address, role string) server {
 	user := os.Getenv("BACKUP_" + role + "_USER")
 	if user == "" {
 		user = "root"
 	}
-	return server{address, user, os.Getenv("BACKUP_" + role + "_PASSWORD")}
+	return server{address: address, user: user, password: os.Getenv("BACKUP_" + role + "_PASSWORD")}
+}
+
+var serviceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9-]*$`)
+
+func activeBackup(repo repository, source server) (repository, server, error) {
+	path := os.Getenv("BACKUP_TOPOLOGY_FILE")
+	if path == "" {
+		return repo, source, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return repo, source, err
+	}
+	var topology struct {
+		Primary, Pending struct{ Name, UUID string }
+		Fenced           bool
+	}
+	if decodeErr := json.Unmarshal(raw, &topology); decodeErr != nil {
+		return repo, source, decodeErr
+	}
+	if topology.Fenced || topology.Pending.Name != "" {
+		return repo, source, errors.New("waiting for MySQL promotion to complete")
+	}
+	id, err := uuid.Parse(topology.Primary.UUID)
+	if err != nil || !serviceName.MatchString(topology.Primary.Name) {
+		return repo, source, errors.New("invalid MySQL backup topology")
+	}
+	source.address = net.JoinHostPort(topology.Primary.Name, "3306")
+	source.expectedUUID = id.String()
+	repo.prefix += "/sources/" + id.String()
+	return repo, source, nil
 }
 
 func (s server) connect(ctx context.Context) (*sql.Conn, func(), error) {
@@ -103,15 +137,24 @@ func Run(ctx context.Context, args []string) error {
 		defer cancel()
 		return fn(jobCtx)
 	}
-	full := func(c context.Context) error { return fullBackup(c, repo, source) }
-	archive := func(c context.Context) error { return archiveOnce(c, repo, source) }
+	active := func(fn func(context.Context, repository, server) error) func(context.Context) error {
+		return func(c context.Context) error {
+			currentRepo, currentSource, topologyErr := activeBackup(repo, source)
+			if topologyErr != nil {
+				return topologyErr
+			}
+			return fn(c, currentRepo, currentSource)
+		}
+	}
+	full := active(fullBackup)
+	archive := active(archiveOnce)
 	switch mode {
 	case "full":
 		return work(full, 2*time.Hour)
 	case "archive-once":
 		return work(archive, 4*time.Minute)
 	case "status":
-		return work(func(c context.Context) error { return status(c, repo, source) }, 10*time.Second)
+		return work(active(status), 10*time.Second)
 	case "archive":
 		interval := 20 * time.Second
 		if raw := os.Getenv("BACKUP_ARCHIVE_INTERVAL"); raw != "" {
@@ -127,14 +170,16 @@ func Run(ctx context.Context, args []string) error {
 			return err
 		}
 		go repeat(ctx, 10*time.Second, func() error {
-			return work(func(c context.Context) error { return reconcileReplicas(c, repo) }, 8*time.Second)
+			return work(active(func(c context.Context, r repository, s server) error {
+				return reconcileReplicas(c, r, s.address)
+			}), 8*time.Second)
 		})
 		return repeat(ctx, time.Minute, func() error {
 			now := time.Now().In(tz)
 			if now.Hour() < 3 {
 				now = now.AddDate(0, 0, -1)
 			}
-			return work(func(c context.Context) error {
+			return work(active(func(c context.Context, repo repository, source server) error {
 				var saved manifest
 				_, err := repo.readJSON(c, dailyKey(now.Format(time.DateOnly)), &saved)
 				if errors.Is(err, os.ErrNotExist) {
@@ -144,7 +189,7 @@ func Run(ctx context.Context, args []string) error {
 					return errors.New("daily manifest is not an instance backup; configure a new BACKUP_PREFIX")
 				}
 				return err
-			}, 2*time.Hour)
+			}), 2*time.Hour)
 		})
 	case "restore":
 		if len(args) != 4 {

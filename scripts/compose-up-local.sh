@@ -15,12 +15,15 @@ fi
 
 files=()
 case "${1:-}" in
-  ha|backup)
+  ha|backup|failover)
     mode="$1"
     shift
     files=(-f docker-compose.yml -f docker-compose.redis-ha.yml -f docker-compose.data-ha.yml --profile ha)
-    if [[ "$mode" == backup ]]; then
+    if [[ "$mode" != ha ]]; then
       files+=(-f docker-compose.backup.yml --profile backup)
+    fi
+    if [[ "$mode" == failover ]]; then
+      files+=(-f docker-compose.mysql-failover.yml)
     fi
     ;;
 esac
