@@ -63,7 +63,7 @@ func fullForDay(ctx context.Context, repo repository, source server, day string)
 	if err := lock(ctx, conn, "zhiguang-full-backup"); err != nil {
 		return err
 	}
-	id, err := sourceID(ctx, conn)
+	id, err := source.id(ctx, conn)
 	if err != nil {
 		return err
 	}
@@ -132,10 +132,10 @@ func resumeReplica(ctx context.Context, repo repository, conn *sql.Conn, key str
 	return repo.writeJSON(ctx, key, replicaPause{}, etag)
 }
 
-func reconcileReplicas(ctx context.Context, repo repository) error {
+func reconcileReplicas(ctx context.Context, repo repository, sourceAddress string) error {
 	var failures []error
 	for _, address := range strings.Split(os.Getenv("BACKUP_REPLICAS"), ",") {
-		if address = strings.TrimSpace(address); address == "" {
+		if address = strings.TrimSpace(address); address == "" || address == sourceAddress {
 			continue
 		}
 		conn, done, id, err := backupReplica(ctx, mysqlServer(address, "REPLICA"))

@@ -1,0 +1,116 @@
+x-failover-env: &failover-env
+  MYSQL_FAILOVER_REPLICATION_PASSWORD: ${MYSQL_FAILOVER_REPLICATION_PASSWORD:-}
+
+x-node: &node
+  entrypoint: ["/bin/bash", "/opt/zhiguang/start-failover.sh"]
+  labels:
+    com.zhiguang.mysql-failover: "true"
+  volumes:
+    - ./docker/mysql:/opt/zhiguang:ro
+
+x-app: &app
+  environment:
+    ZG_MYSQL_HOST: mysql-writer
+    ZG_MYSQL_PORT: "3306"
+  depends_on: !override
+    mysql-writer:
+      condition: service_healthy
+    elasticsearch-init:
+      condition: service_completed_successfully
+    kafka-init:
+      condition: service_completed_successfully
+    minio-init:
+      condition: service_completed_successfully
+    redis-sentinel-1:
+      condition: service_healthy
+
+x-backup: &backup
+  environment:
+    BACKUP_TOPOLOGY_FILE: /failover/topology.json
+    BACKUP_REPLICAS: mysql:3306,mysql-replica-1:3306,mysql-replica-2:3306
+  volumes:
+    - mysql_failover_state:/failover:ro
+  depends_on:
+    mysql-writer:
+      condition: service_healthy
+
+services:
+  mysql:
+    <<: *node
+    environment:
+      <<: *failover-env
+      MYSQL_FAILOVER_ROLE: primary
+    command: [mysqld, --defaults-extra-file=/opt/zhiguang/failover.cnf, --server-id=1]
+    volumes:
+      - ./docker/mysql:/opt/zhiguang:ro
+      - mysql_failover_1:/var/lib/mysql
+
+  mysql-replica-1:
+    <<: *node
+    environment:
+      <<: *failover-env
+      MYSQL_FAILOVER_ROLE: replica
+      MYSQL_REPLICA_SOURCE_HOST: mysql
+    command: [mysqld, --defaults-extra-file=/opt/zhiguang/failover.cnf, --server-id=2]
+    depends_on: !override []
+    volumes: !override
+      - ./docker/mysql:/opt/zhiguang:ro
+      - mysql_failover_2:/var/lib/mysql
+
+  mysql-replica-2:
+    <<: *node
+    environment:
+      <<: *failover-env
+      MYSQL_FAILOVER_ROLE: replica
+      MYSQL_REPLICA_SOURCE_HOST: mysql
+    command: [mysqld, --defaults-extra-file=/opt/zhiguang/failover.cnf, --server-id=3]
+    depends_on: !override []
+    volumes: !override
+      - ./docker/mysql:/opt/zhiguang:ro
+      - mysql_failover_3:/var/lib/mysql
+
+  mysql-writer:
+    build:
+      context: .
+      dockerfile: docker/mysql/failover.Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      <<: *failover-env
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_FAILOVER_NODES: mysql,mysql-replica-1,mysql-replica-2
+      MYSQL_FAILOVER_PROJECT: ${COMPOSE_PROJECT_NAME}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - mysql_failover_state:/state
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "mysql-failover", "ready"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 45s
+
+  app: *app
+  app-secondary: *app
+
+  canal:
+    environment:
+      canal.instance.master.address: mysql-writer:3306
+      canal.instance.gtidon: "true"
+      canal.instance.dbPassword: ${MYSQL_ROOT_PASSWORD}
+    volumes:
+      - canal_failover_conf:/home/admin/canal-server/conf/example
+    depends_on: !override
+      mysql-writer:
+        condition: service_healthy
+
+  mysql-backup: *backup
+  mysql-binlog-archive: *backup
+
+volumes:
+  mysql_failover_1:
+  mysql_failover_2:
+  mysql_failover_3:
+  mysql_failover_state:
+  canal_failover_conf:
