@@ -44,18 +44,15 @@ func adjacent(file, next string) bool {
 
 func logKey(id, file string) string { return "archive/" + id + "/" + file }
 
-func (s server) id(ctx context.Context, conn *sql.Conn) (string, error) {
+func sourceID(ctx context.Context, conn *sql.Conn) (string, error) {
 	var id, gtid, format string
 	var readOnly bool
 	err := conn.QueryRowContext(ctx, "SELECT @@server_uuid, @@gtid_mode, @@read_only, @@binlog_format").Scan(&id, &gtid, &readOnly, &format)
 	if err != nil {
 		return "", err
 	}
-	if readOnly || format != "ROW" || (gtid != "OFF" && gtid != "ON") {
-		return "", errors.New("archive source must be writable with ROW binlog and stable GTID mode")
-	}
-	if s.expectedUUID != "" && (id != s.expectedUUID || gtid != "ON") {
-		return "", errors.New("archive source UUID or GTID mode differs from failover topology")
+	if gtid != "OFF" || readOnly || format != "ROW" {
+		return "", errors.New("archive source must be the writable GTID-OFF server with ROW binlog")
 	}
 	var file, includeDB, excludeDB, executedGTIDs string
 	var offset uint64
@@ -104,7 +101,7 @@ func archiveOnce(ctx context.Context, repo repository, source server) error {
 	if err := lock(ctx, conn, "zhiguang-binlog-archive"); err != nil {
 		return err
 	}
-	id, err := source.id(ctx, conn)
+	id, err := sourceID(ctx, conn)
 	if err != nil {
 		return err
 	}
@@ -220,7 +217,7 @@ func status(ctx context.Context, repo repository, source server) error {
 		return err
 	}
 	defer closeConn()
-	id, err := source.id(ctx, conn)
+	id, err := sourceID(ctx, conn)
 	if err != nil {
 		return err
 	}

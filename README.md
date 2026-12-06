@@ -626,8 +626,6 @@ flowchart TD
 
 应用启动与 `make db-init` 共用 `db/migrations/`。启动备份服务前，在 `.env.local` 配置独立对象存储，然后运行 `./scripts/compose-up-local.sh backup up -d --build`。详见 [MySQL 备份与恢复操作手册](docs/MySQL备份与恢复操作手册.md)和 [MySQL 分钟级备份与恢复设计](docs/MySQL分钟级备份与恢复设计.md)。
 
-单机 Compose 可用 `failover` 模式启动 GTID 一主两从和固定写入口 `mysql-writer:3306`。这个模式使用独立 MySQL 数据卷，已有环境需先迁移数据。 [MySQL 自动切换操作手册](docs/MySQL自动切换操作手册.md)
-
 视频上传的前后端职责、并发约束和故障复验见 [视频分片上传设计](docs/视频分片上传设计.md)。
 
 评论分页、通知投影和多实例并发处理见 [知文评论与站内通知设计](docs/知文评论与站内通知设计.md)。
